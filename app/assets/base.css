@@ -1,0 +1,111 @@
+/* Plain values: the brand's fonts, logo and pictures are not part of this licence. */
+:root {
+  --rojo: #b3261e;
+  --rojo-osc: #8c1d18;
+  --rojo-cl: #d9605a;
+  --rojo-bg: #fbeaea;
+  --rojo-ink: #8c1d18;
+  --rosa: #d9d9de;
+  --rosa-s: #e9e9ee;
+  --rosa-t: #f6f6f8;
+  --marcador: #dfe6f5;
+  --crema: #ececf0;
+  --papel: #fdfdfd;
+  --linea: #dcdce2;
+  --linea-f: #eeeef2;
+  --tinta: #17171a;
+  --gris: #6f6f78;
+  --gris-ink: #5d5d66;
+  --gris-cl: #9a9aa3;
+  --gris-cl-ink: #83838c;
+  --ok: #2f8f5b;
+  --ok-osc: #24704a;
+  --ok-bg: #e3f2e9;
+  --ok-ink: #27784c;
+  --marca-otro: #7b4fcf;
+  --font-display: system-ui, sans-serif;
+  --font-body: system-ui, sans-serif;
+  --font-hand: system-ui, sans-serif;
+  --fs-d2: 22px;
+  --fs-d4: 15px;
+  --fs-1: 14px;
+  --fs-2: 13px;
+  --fs-3: 12px;
+  --fs-4: 11px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-card: 16px;
+  --sp-inline: 8px;
+  --sp-label: 6px;
+  --sp-title: 12px;
+  --radius: 14px;
+  --radius-sm: 8px;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 8px 24px -12px rgb(0 0 0 / 0.14);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+* {
+  margin: 0;
+}
+
+html,
+body,
+#__nuxt {
+  height: 100%;
+}
+
+body {
+  background: var(--papel);
+  color: var(--tinta);
+  font-family: var(--font-body);
+  font-size: var(--fs-1);
+  line-height: 1.5;
+}
+
+input,
+button,
+textarea,
+select {
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+a {
+  color: var(--rojo-osc);
+}
+
+:focus-visible {
+  outline: 2px solid var(--tinta);
+  outline-offset: 2px;
+}
+
+@media (max-width: 780px), (pointer: coarse) {
+  input:not([type="range"], [type="checkbox"], [type="radio"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms;
+    transition-duration: 0.001ms;
+  }
+}
