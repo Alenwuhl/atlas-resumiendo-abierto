@@ -38,6 +38,10 @@ colores por nervio quedan vacíos.
 - **Z-Anatomy**, de Gauthier Kervyn y colaboradores. CC BY-SA 4.0. https://www.z-anatomy.com/
 - **BodyParts3D**, © The Database Center for Life Science. CC BY 4.0.
   https://dbarchive.biosciencedbc.jp/en/bodyparts3d/desc.html
+- Valvas anteriores mitral y tricúspide, coroides, tarsos y mesenterio:
+  **BodyParts3D 4.3**, © The Database Center for Life Science, CC BY-SA 2.1 Japón, adaptadas
+  (escala, posición y simplificación). https://github.com/olivercase/body_parts_3d_api y
+  https://creativecommons.org/licenses/by-sa/2.1/jp/
 - Modelos de referencia que nombra Z-Anatomy:
   - Brainder y White matter, University of Washington.
   - Cranial Nerves and Foramina, University of Dundee, CAHID. CC BY 4.0.

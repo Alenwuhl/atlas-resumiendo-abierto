@@ -23,9 +23,14 @@ export interface AtlasView {
 /** The chosen structure, as far as drawing is concerned. */
 export interface Focus {
   ids: ReadonlySet<number>
-  system: SystemKey
+  /** Its own system, or null when it is made of several structures. */
+  system: SystemKey | null
   /** Others cover it, so they turn transparent. */
   cleared: boolean
+  /** Not even the bones or its own system stay solid around it. */
+  bare?: boolean
+  /** Pieces that are the same as the chosen one, drawn whole: they would show through it. */
+  instead?: ReadonlySet<number>
 }
 
 /** What transparency applies to: what wraps or fills the body. */
@@ -65,15 +70,22 @@ export function pieceState(piece: Piece, view: AtlasView, focus: Focus | null = 
   if (piece.sex && piece.sex !== view.sex) return HIDDEN
   if (view.hidden.includes(piece.id)) return HIDDEN
   if (view.isolated) return view.isolated.includes(piece.id) ? SOLID : HIDDEN
+  // Inside others, whatever system or region is on: it shows only while it is the chosen one.
+  if (piece.extra) {
+    if (!focus?.ids.has(piece.id)) return HIDDEN
+    return view.ghosted.includes(piece.id) ? VEIL : SOLID
+  }
   if (!view.systems[piece.system]) return HIDDEN
   if (view.region && !showsIn(piece, view.region)) return HIDDEN
   // The source gives no depth for a few muscles: treat them as deep, so they never vanish.
   if (piece.system === 'm' && (piece.depth || 3) < view.depth) return HIDDEN
   if (view.ghosted.includes(piece.id)) return VEIL
   if (focus?.ids.has(piece.id)) return SOLID
+  if (focus?.instead?.has(piece.id)) return HIDDEN
   if (piece.sheer) return GHOST
   if (view.sheerWraps && isWrap(piece.system)) return GHOST
   if (view.seeThrough && WRAPPING.has(piece.system)) return GHOST
+  if (focus?.bare) return GHOST
   if (focus?.cleared) {
     const keep = piece.system === 'h' || (piece.system === focus.system && focus.system !== 'm')
     if (!keep) return GHOST
@@ -177,18 +189,22 @@ export const withPalette = (v: AtlasView, palette: Palette): AtlasView => ({ ...
 export function revealing(v: AtlasView, pieces: Piece[]): AtlasView {
   let next = v
   const ids = pieces.map((p) => p.id)
-  const first = pieces[0]
-  if (!first) return v
-  if (first.sex && first.sex !== next.sex) next = withSex(next, first.sex)
+  if (!pieces.length) return v
+  const sex = pieces.find((p) => p.sex)?.sex
+  if (sex && sex !== next.sex) next = withSex(next, sex)
   if (next.isolated && !ids.every((id) => next.isolated?.includes(id)))
     next = withIsolated(next, null)
-  if (!next.systems[first.system]) next = withSystem(next, first.system, true)
+  // What is inside others doesn't need its system on.
+  const own = pieces.filter((p) => !p.extra)
+  for (const { system } of own) {
+    if (!next.systems[system]) next = withSystem(next, system, true)
+  }
   const { region } = next
-  if (region && pieces.some((p) => !showsIn(p, region))) next = withRegion(next, null)
+  if (region && own.some((p) => !showsIn(p, region))) next = withRegion(next, null)
   if (ids.some((id) => next.hidden.includes(id) || next.ghosted.includes(id))) {
     next = withRestored(next, ids)
   }
-  if (first.system === 'm' && pieces.some((p) => (p.depth || 3) < next.depth)) {
+  if (own.some((p) => p.system === 'm' && (p.depth || 3) < next.depth)) {
     next = withDepth(next, 1)
   }
   return next

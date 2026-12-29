@@ -1,36 +1,54 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { regionInfo, systemInfo } from '~/utils/anatomia/catalog'
+import { regionInfo, SEXES, systemInfo } from '~/utils/anatomia/catalog'
 import type { Lock } from '~/utils/anatomia/parts'
-import type { Unit } from '~/utils/anatomia/study'
+import type { Found, Hit } from '~/utils/anatomia/search'
+import type { Sex } from '~/utils/anatomia/types'
 import LockIcon from './LockIcon.vue'
 
 const props = defineProps<{
-  find: (query: string) => Unit[]
+  find: (query: string) => Found
   ready: boolean
-  lock: (unit: Unit) => Lock | null
+  lock: (hit: Hit) => Lock | null
   /** The search itself isn't open. */
   shut?: boolean
 }>()
-const emit = defineEmits<{ choose: [unit: Unit]; open: []; hide: []; locked: [] }>()
+const emit = defineEmits<{ choose: [hit: Hit]; open: []; hide: []; locked: [] }>()
 
 const query = ref('')
 const open = ref(false)
 const active = ref(0)
 const input = ref<HTMLInputElement>()
 
-const results = computed(() => (props.ready ? props.find(query.value) : []))
+const FIRST = 9
+const every = ref(false)
+const found = computed<Found>(() =>
+  props.ready && showing.value ? props.find(query.value) : { hits: [], missing: null },
+)
+const results = computed(() => (every.value ? found.value.hits : found.value.hits.slice(0, FIRST)))
 const showing = computed(() => open.value && query.value.trim() !== '')
 const activeId = computed(() =>
   showing.value && results.value[active.value] ? `atlas-result-${active.value}` : undefined,
 )
 
-function choose(unit: Unit | undefined) {
-  if (!unit) return
+const bodyName = (sex: Sex) => SEXES.find((s) => s.key === sex)?.name
+const systemOf = ({ unit, whole, point }: Hit) =>
+  (unit ?? point?.unit ?? whole?.units[0])?.system ?? 'o'
+/** What each result is: a structure, an organ made of several, or a spot of one. */
+function about({ unit, whole, point }: Hit): string {
+  if (whole) return whole.organ ? 'Órgano entero' : 'Conjunto de estructuras'
+  if (point) return `Parte de: ${point.unit.name}`
+  if (!unit) return ''
+  const where = `${systemInfo[unit.system].one}, ${regionInfo[unit.region].name.toLowerCase()}`
+  return unit.aka ? `${where}. También: ${unit.aka}` : where
+}
+
+function choose(hit: Hit | undefined) {
+  if (!hit) return
   query.value = ''
   open.value = false
   input.value?.blur()
-  emit('choose', unit)
+  emit('choose', hit)
 }
 
 function key(event: KeyboardEvent) {
@@ -51,6 +69,7 @@ function key(event: KeyboardEvent) {
 
 function typed() {
   active.value = 0
+  every.value = false
   open.value = true
 }
 
@@ -97,29 +116,31 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6" /></svg>
     </button>
     <div v-show="showing" class="search__box">
+      <p v-if="found.missing" class="search__none" role="status">«{{ found.missing }}» todavía no está en el modelo 3D.</p>
       <ul v-show="results.length" id="atlas-results" role="listbox" aria-label="Resultados">
         <li
-          v-for="(u, i) in results"
+          v-for="(h, i) in results"
           :id="`atlas-result-${i}`"
-          :key="u.key"
+          :key="h.key"
           role="option"
           :aria-selected="i === active"
           @pointerdown.prevent
-          @click="choose(u)"
+          @click="choose(h)"
         >
-          <i :style="{ background: systemInfo[u.system].color }" aria-hidden="true" />
+          <i :class="{ spot: h.point }" :style="{ '--of': systemInfo[systemOf(h)].color }" aria-hidden="true" />
           <span>
-            {{ u.name }}
-            <small>
-              {{ systemInfo[u.system].one }}, {{ regionInfo[u.region].name.toLowerCase()
-              }}{{ u.aka ? `. También: ${u.aka}` : '' }}
-            </small>
-            <small v-if="lock(u)">{{ lock(u)?.text }}</small>
+            {{ h.name }}
+            <small>{{ about(h) }}</small>
+            <small v-if="h.elsewhere" class="search__body">Está en el cuerpo de {{ bodyName(h.elsewhere) }}</small>
+            <small v-if="lock(h)">{{ lock(h)?.text }}</small>
           </span>
-          <LockIcon v-if="lock(u)" class="search__lock" />
+          <LockIcon v-if="lock(h)" class="search__lock" />
         </li>
       </ul>
-      <p v-if="!results.length" class="search__none" role="status">
+      <button v-if="found.hits.length > results.length" type="button" class="search__more" @pointerdown.prevent @click="every = true">
+        Ver más resultados ({{ found.hits.length }})
+      </button>
+      <p v-if="!results.length && !found.missing" class="search__none" role="status">
         {{ ready ? 'No encontramos esa estructura. Probá con otra palabra.' : 'Esperá a que cargue el modelo.' }}
       </p>
     </div>
@@ -249,6 +270,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
   width: 12px;
   height: 12px;
   border-radius: 50%;
+  background: var(--of);
+}
+
+/* A spot of something, not the thing. */
+.search li i.spot {
+  border: 3px solid var(--of);
+  background: none;
 }
 
 .search small {
@@ -260,6 +288,25 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
 
 .search li[aria-selected='true'] small {
   color: var(--tinta);
+}
+
+.search small.search__body {
+  color: var(--rojo-osc);
+  font-weight: 600;
+}
+
+.search__more {
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--linea);
+  color: var(--rojo-osc);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.search__more:hover {
+  background: var(--rosa-t);
 }
 
 .search__lock {

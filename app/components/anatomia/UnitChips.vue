@@ -1,8 +1,7 @@
-<script setup lang="ts">
-import type { Unit } from '~/utils/anatomia/study'
-
-defineProps<{ units: Unit[] }>()
-defineEmits<{ choose: [unit: Unit] }>()
+<script setup lang="ts" generic="Named extends { key: string; name: string }">
+/** Anything that opens by its key. */
+defineProps<{ units: Named[] }>()
+defineEmits<{ choose: [unit: Named] }>()
 </script>
 
 <template>

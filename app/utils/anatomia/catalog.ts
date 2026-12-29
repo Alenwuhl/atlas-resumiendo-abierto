@@ -204,6 +204,7 @@ export function buildPieces(manifest: ModelManifest): Piece[] {
   const add = (
     { base, entries }: Pick<ModelSystem, 'base' | 'entries'>,
     systemOf: (index: number) => SystemKey,
+    extra = false,
   ) => {
     entries.forEach((e, i) => {
       const system = systemOf(i)
@@ -219,6 +220,7 @@ export function buildPieces(manifest: ModelManifest): Piece[] {
         ...(e.context && { context: e.context }),
         ...(e.sex && { sex: e.sex }),
         ...(e.sheer && { sheer: true }),
+        ...(extra && { extra: true as const }),
       })
       const pair = e.side === 'pair'
       pieces[base + i] = piece(base + i, e.side === 'pair' ? 'r' : e.side)
@@ -226,8 +228,9 @@ export function buildPieces(manifest: ModelManifest): Piece[] {
     })
   }
   for (const system of SYSTEM_KEYS) add(manifest.systems[system], () => system)
-  const { female, femaleSkin } = manifest
+  const { female, femaleSkin, extra } = manifest
   add(female, (i) => female.entries[i]?.system ?? 'o')
   add(femaleSkin, () => 'p')
+  add(extra, (i) => extra.entries[i]?.system ?? 'o', true)
   return pieces
 }

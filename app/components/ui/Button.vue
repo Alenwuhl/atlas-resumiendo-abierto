@@ -26,6 +26,7 @@ withDefaults(
 /* Solid drop-shadow that lifts on hover and depresses on click — from the
  * approved mockup (.btn). */
 .btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -44,6 +45,14 @@ withDefaults(
     transform 0.14s ease,
     box-shadow 0.14s ease,
     background-color 0.14s ease;
+}
+
+/* It lifts and sinks under the pointer. Without this, a pointer on its very edge falls off, it
+ * comes back, and it shakes for as long as the pointer stays. */
+.btn:not(:disabled):is(:hover, :active)::after {
+  content: "";
+  position: absolute;
+  inset: -2px 0;
 }
 
 @media (max-width: 780px), (pointer: coarse) {

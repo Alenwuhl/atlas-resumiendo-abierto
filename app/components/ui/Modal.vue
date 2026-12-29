@@ -13,8 +13,12 @@ const props = withDefaults(
     /** 'wide' expands to 680px for content that needs more room (e.g. bulk-review tables). */
     size?: 'default' | 'wide'
     layer?: 'default' | 'confirm'
+    /** Saving: nothing changes nor closes until it answers, so a failure loses nothing. */
+    busy?: boolean
+    /** Why it could not be saved: said next to the buttons, in sight on a phone. */
+    error?: string
   }>(),
-  { size: 'default', layer: 'default' },
+  { size: 'default', layer: 'default', busy: false, error: '' },
 )
 
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
@@ -37,6 +41,7 @@ function setBodyLock(open: boolean) {
 }
 
 function close() {
+  if (props.busy) return
   emit('update:modelValue', false)
 }
 
@@ -87,15 +92,17 @@ onBeforeUnmount(() => {
             type="button"
             class="modal__close"
             aria-label="Cerrar"
+            :disabled="busy"
             @click="close"
           >
             <span aria-hidden="true">✕</span>
           </button>
         </header>
-        <div class="modal__body">
+        <div class="modal__body" :inert="busy">
           <slot />
         </div>
         <footer v-if="$slots.actions" class="modal__actions">
+          <p v-if="error" class="modal__error" role="alert">{{ error }}</p>
           <slot name="actions" />
         </footer>
       </div>
@@ -169,9 +176,17 @@ onBeforeUnmount(() => {
 
 .modal__actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--sp-inline);
   margin-top: var(--sp-card); /* body → actions */
+}
+
+.modal__error {
+  flex: 1 0 100%;
+  color: var(--rojo-osc);
+  font-size: var(--fs-2);
+  font-weight: 600;
 }
 
 @keyframes modal-fade {
@@ -216,7 +231,6 @@ onBeforeUnmount(() => {
     padding: var(--sp-3) var(--sp-card) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
     background: var(--papel);
     border-top: 1px solid var(--linea);
-    flex-wrap: wrap;
   }
 }
 </style>
@@ -224,5 +238,12 @@ onBeforeUnmount(() => {
 <style>
 body.modal-open {
   overflow: hidden;
+}
+
+/* On a phone the buttons of a dialog are at the bottom, where the notices come up. */
+@media (max-width: 600px) {
+  body.modal-open {
+    --toast-bottom: 84px;
+  }
 }
 </style>

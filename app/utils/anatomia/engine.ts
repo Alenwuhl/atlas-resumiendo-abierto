@@ -121,6 +121,8 @@ const ANCHOR_EVERY = 120
 /** View heights per second while a button is held, and for one short press. */
 const HOLD_SPEED = 0.9
 const PRESS_STEP = 0.14
+/** A spot lies this close under the surface at most, in metres. */
+const SPOT_DEPTH = 0.006
 const START = new Vector3(0, 0.868, 0)
 
 const toLinear = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
@@ -165,6 +167,13 @@ const TILTED = [0, 180].flatMap((turn) =>
 
 const FLIGHT_MS = 750
 const ease = (t: number) => 1 - (1 - t) ** 3
+
+/** A named point on the surface of a piece, and which way it faces. */
+export interface Spot {
+  id: number
+  at: Vec3
+  normal: Vec3
+}
 
 export class AnatomyEngine {
   /** Called after every frame, for overlays that follow the model. */
@@ -222,6 +231,7 @@ export class AnatomyEngine {
     is: Anchor['is']
     point: Vector3 | null
   } | null = null
+  private spotted: { key: string; pose: string; at: number; seen: boolean } | null = null
   private anchorTimer: ReturnType<typeof setTimeout> | undefined
   private lastTick = 0
   private flight: {
@@ -649,8 +659,10 @@ export class AnatomyEngine {
   /**
    * Look at some pieces, from `turn` or from wherever they show best. Returns the
    * share of them that isn't covered by others from there, 1 when all of it shows.
+   * With `ownSide`, from the side of the body they are nearest to, rather than its opposite:
+   * for when nothing around stays solid, and they would show as well from both.
    */
-  flyToPieces(ids: number[], turn?: number, rise?: number): number {
+  flyToPieces(ids: number[], turn?: number, rise?: number, ownSide = false): number {
     const box = this.boxOf(ids)
     if (!box) return 1
     const center = box.min.clone().add(box.max).multiplyScalar(0.5)
@@ -661,10 +673,13 @@ export class AnatomyEngine {
       const wanted = new Set(ids)
       const radius = Math.max(0.05, size.length() / 2)
       const seen = PROBES.map((p) => this.visiblePixels(wanted, center, radius, p.dir))
-      let best = 0
-      PROBES.forEach((p, i) => {
-        if ((seen[i] ?? 0) * p.weight > (seen[best] ?? 0) * (PROBES[best]?.weight ?? 1)) best = i
-      })
+      const back = ownSide && this.isBehind(ids, box)
+      const score = (i: number) => {
+        const { turn: from = 0, weight = 1 } = PROBES[i] ?? {}
+        const facing = Math.cos((from * Math.PI) / 180) * (back ? -1 : 1)
+        return (seen[i] ?? 0) * (!ownSide ? weight : facing < -0.1 ? 0.75 : facing > 0.9 ? 1 : 0.92)
+      }
+      const best = PROBES.reduce((top, _, i) => (score(i) > score(top) ? i : top), 0)
       dir = (PROBES[best]?.dir ?? direction(0)).clone()
       const alone = this.visiblePixels(wanted, center, radius, dir, true)
       share = alone ? (seen[best] ?? 0) / alone : 1
@@ -673,6 +688,21 @@ export class AnatomyEngine {
     this.framed = { height: extent * 1.4 + 0.09, width: extent + 0.08 }
     this.fly(center, dir, this.distanceFor(this.framed.height, this.framed.width))
     return share
+  }
+
+  /** Nearer to the back than to the front of the body, at their height. */
+  private isBehind(ids: number[], { min, max }: { min: Vector3; max: Vector3 }): boolean {
+    const own = new Set(ids)
+    const y = (min.y + max.y) / 2
+    let [back, front] = [min.z, max.z]
+    for (const [id, box] of this.bounds) {
+      if (own.has(id) || this.state[this.texel(id, 0) + 3] === HIDDEN) continue
+      if (box.min[1] > y || box.max[1] < y || box.min[0] > max.x || box.max[0] < min.x) continue
+      back = Math.min(back, box.min[2])
+      front = Math.max(front, box.max[2])
+    }
+    // What is in the middle is looked at from the front.
+    return (min.z + max.z) / 2 < back + (front - back) * 0.33
   }
 
   /**
@@ -714,18 +744,26 @@ export class AnatomyEngine {
     return { px: seen[least] ?? 0, share: Math.min(...shares) }
   }
 
-  /** CSS pixels each group would fill with the camera there, away from the panels. */
-  private countFrom(target: Vector3, dir: Vector3, distance: number, groups: Set<number>[]) {
+  /** Run something with the camera there, and bring it back. */
+  private from<T>(target: Vector3, dir: Vector3, distance: number, run: () => T): T {
     const { position, quaternion } = this.camera
     const from = { position: position.clone(), quaternion: quaternion.clone() }
     const reach = Math.max(this.controls.minDistance, distance)
     position.copy(target).addScaledVector(dir.clone().normalize(), reach)
     this.camera.lookAt(target)
     this.aim(this.camera, this.panes()[0]?.cx ?? this.width / 2)
-    const { pixels, w, h, scale } = this.numbers(TRIAL_SIZE)
-    position.copy(from.position)
-    quaternion.copy(from.quaternion)
-    this.camera.updateMatrixWorld()
+    try {
+      return run()
+    } finally {
+      position.copy(from.position)
+      quaternion.copy(from.quaternion)
+      this.camera.updateMatrixWorld()
+    }
+  }
+
+  /** CSS pixels each group would fill with the camera there, away from the panels. */
+  private countFrom(target: Vector3, dir: Vector3, distance: number, groups: Set<number>[]) {
+    const { pixels, w, h, scale } = this.from(target, dir, distance, () => this.numbers(TRIAL_SIZE))
     const free = this.free()
     const count = groups.map(() => 0)
     for (let y = 0; y < h; y++) {
@@ -1047,6 +1085,68 @@ export class AnatomyEngine {
     return { pixels, w, h, scale }
   }
 
+  /** Where a point of a piece is now, also when they are spread apart. */
+  private placed({ id, at }: Spot): Vector3 {
+    const moved = new Vector3().fromArray(this.state, this.texel(id, 3))
+    return new Vector3(...at).addScaledVector(moved, this.spread)
+  }
+
+  /** Look at a spot of a piece from the side it faces. False when something is over it. */
+  flyToSpot(spot: Spot): boolean {
+    const box = this.boxOf([spot.id])
+    if (!box) return true
+    const target = this.placed(spot)
+    const dir = new Vector3(...spot.normal)
+    // Near enough to see the spot, with enough of its piece around to know where it is.
+    const size = box.max.distanceTo(box.min)
+    const extent = Math.min(0.34, Math.max(0.09, size * 0.62))
+    this.framed = { height: extent, width: extent }
+    const distance = this.distanceFor(extent, extent)
+    const sees = () => this.from(target, dir, distance, () => this.clearTo(target))
+    const seen = sees()
+    this.fly(target, dir, distance)
+    // What the piece itself covers can't be helped by taking others away.
+    return seen || !this.alone(new Set([spot.id]), sees)
+  }
+
+  /** Nothing solid between the camera and a point. */
+  private clearTo(point: Vector3): boolean {
+    const p = point.clone().project(this.camera)
+    const [x, y] = [((p.x + 1) / 2) * this.width, ((1 - p.y) / 2) * this.height]
+    const pixel = this.pixelAt(this.camera, this.panes()[0]?.cx ?? this.width / 2, x, y)
+    if (!(pixel[0] ?? 0) && !(pixel[1] ?? 0)) return true
+    const depth = ((pixel[2] ?? 0) + (pixel[3] ?? 0) * 256) / 2048
+    const ahead = this.camera.getWorldDirection(new Vector3())
+    return depth > point.clone().sub(this.camera.position).dot(ahead) - SPOT_DEPTH
+  }
+
+  /** Where a spot is on the main view. Whether it shows is looked at every little while. */
+  spot(spot: Spot): Anchor {
+    if (this.state[this.texel(spot.id, 0) + 3] === HIDDEN) return { is: 'away' }
+    const point = this.placed(spot)
+    const { x, y, z, w } = this.cut
+    if (this.shared.uCutOn?.value && x * point.x + y * point.y + z * point.z > w) {
+      return { is: 'cut' }
+    }
+    const pose = [...this.camera.position.toArray(), ...this.camera.quaternion.toArray()].join()
+    const key = `${this.revision}:${spot.id}:${spot.at.join()}`
+    const now = performance.now()
+    const last = this.spotted
+    if (last?.key !== key || (last.pose !== pose && now - last.at > ANCHOR_EVERY)) {
+      this.spotted = { key, pose, at: now, seen: this.clearTo(point) }
+    } else if (last.pose !== pose) {
+      clearTimeout(this.anchorTimer)
+      this.anchorTimer = setTimeout(this.invalidate, ANCHOR_EVERY + 10)
+    }
+    if (!this.spotted?.seen) return { is: 'covered' }
+    const p = point.project(this.camera)
+    const at = { x: ((p.x + 1) / 2) * this.width, y: ((1 - p.y) / 2) * this.height }
+    const free = this.free()
+    const inside =
+      p.z < 1 && at.x > free.x && at.x < free.x + free.w && at.y > free.y && at.y < free.y + free.h
+    return inside ? { is: 'seen', ...at } : { is: 'away' }
+  }
+
   /** Look for these pieces in the main view, away from the panels over it. */
   private lookFor(wanted: Set<number>): { is: Anchor['is']; point: Vector3 | null } {
     const { pixels, w, h, scale } = this.numbers(ANCHOR_SIZE)
@@ -1112,20 +1212,26 @@ export class AnatomyEngine {
     }
   }
 
+  /** One pixel of a pane, as piece number and depth. */
+  private pixelAt(camera: PerspectiveCamera, cx: number, x: number, y: number): Uint8Array {
+    this.aim(camera, cx, x - 0.5, y - 0.5, 1, 1)
+    const pixel = new Uint8Array(4)
+    this.withPicking(() => {
+      this.renderer.setRenderTarget(this.pickTarget)
+      this.renderer.clear()
+      this.renderer.render(this.scene, camera)
+      this.renderer.readRenderTargetPixels(this.pickTarget, 0, 0, 1, 1, pixel)
+    })
+    this.aim(camera, cx)
+    return pixel
+  }
+
   /** The solid piece under a point of the canvas, in CSS pixels. */
   pick(x: number, y: number): number | null {
     const pane = this.panes().find((p) => x >= p.x0 && x <= p.x1)
     if (!pane) return null
     this.syncMirror()
-    this.aim(pane.camera, pane.cx, x - 0.5, y - 0.5, 1, 1)
-    const pixel = new Uint8Array(4)
-    this.withPicking(() => {
-      this.renderer.setRenderTarget(this.pickTarget)
-      this.renderer.clear()
-      this.renderer.render(this.scene, pane.camera)
-      this.renderer.readRenderTargetPixels(this.pickTarget, 0, 0, 1, 1, pixel)
-    })
-    this.aim(pane.camera, pane.cx)
+    const pixel = this.pixelAt(pane.camera, pane.cx, x, y)
     const code = (pixel[0] ?? 0) + (pixel[1] ?? 0) * 256
     return code ? code - 1 : null
   }

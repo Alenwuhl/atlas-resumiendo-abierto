@@ -17,6 +17,7 @@ import {
   systemLock,
 } from '~/utils/anatomia/parts'
 import { isUpright, PARTS, type Part } from '~/utils/anatomia/room'
+import type { Target } from '~/utils/anatomia/search'
 import { readSex, rememberSex, withSexParam } from '~/utils/anatomia/sex'
 import { fromHash, inSex, toHash, type Unit } from '~/utils/anatomia/study'
 import type { RegionKey, Sex, Side, SystemKey } from '~/utils/anatomia/types'
@@ -38,6 +39,12 @@ type Tab = 'regions'
 
 const parts = useAtlasParts()
 const lockOf = (unit: Unit): Lock | null => parts.value && structureLock(parts.value, unit)
+/** Several at once are closed when all of them are: with some open, those show. */
+function targetLock({ unit, whole, point, sex }: Target): Lock | null {
+  if (!whole) return lockOf((unit ?? point?.unit) as Unit)
+  const found = whole.units.filter((u) => inSex(u, sex ?? view.value.sex)).map(lockOf)
+  return found.every(Boolean) ? (found[0] ?? null) : null
+}
 /** Tools and extras that aren't open. */
 const locks = computed(() => {
   const found: Partial<Record<FeatureKey, Lock>> = {}
@@ -145,9 +152,10 @@ async function showCard() {
   setClosed(['panel'], false)
   sheet.value = 'regions'
 }
+const chosenName = computed(() => selected.value?.point?.name ?? selected.value?.unit.name ?? '')
 const panelName = computed(() => {
   if (practising.value) return 'Ver la pregunta'
-  if (selected.value) return selected.value.unit.name
+  if (selected.value) return chosenName.value
   return 'Regiones'
 })
 
@@ -204,10 +212,10 @@ const tellSystem = (key: SystemKey) => tell(systemInfo[key].name, systemLocks.va
 
 /** Everything that opens a structure by its name comes through here. */
 async function openKey(key: string, side: Side | null = null): Promise<boolean> {
-  const unit = atlas.unit(key)
-  const lock = unit && lockOf(unit)
-  if (unit && lock) {
-    tell(unit.name, lock)
+  const target = atlas.target(key)
+  const lock = target && targetLock(target)
+  if (target && lock) {
+    tell(target.name, lock)
     return false
   }
   return atlas.open(key, side)
@@ -353,7 +361,10 @@ const TAG_NOTES: Record<Anchor['is'], string> = {
   away: '',
 }
 
-/** The name on a paper tag, with a line to the structure. Desktop only: phones have the sheet. */
+/**
+ * The name on a paper tag, with a line to the structure. Phones have it on the sheet, so
+ * there it is only for a spot, which has to be marked on the model.
+ */
 function placeTag() {
   const element = tag.value
   const box = root.value
@@ -361,7 +372,8 @@ function placeTag() {
   if (!element || !box || !engine) return
   const ids = selected.value ? atlas.focusIds() : []
   cutAway.value = engine.isCutAway(ids)
-  const at = compact.value || engine.flying ? null : engine.anchor(ids)
+  const point = selected.value?.point
+  const at = engine.flying ? null : point ? atlas.spot() : compact.value ? null : engine.anchor(ids)
   const shown = at !== null && at.is !== 'away'
   element.style.visibility = shown ? 'visible' : 'hidden'
   leader.value = null
@@ -377,7 +389,11 @@ function placeTag() {
   const min = insets.left + 4
   const max = Math.max(min, box.offsetWidth - insets.right - 4 - w)
   const highest = insets.top - (double.value ? 32 : 0) + 4
-  const lowest = box.offsetHeight - dockHeight.value - h - 14
+  const lowest =
+    box.offsetHeight -
+    (compact.value ? insets.bottom : dockHeight.value) -
+    h -
+    (compact.value ? 6 : 14)
   if (at.is !== 'seen') {
     // Nothing to point at: under the search field, in the middle.
     element.style.left = `${(min + max) / 2}px`
@@ -386,9 +402,10 @@ function placeTag() {
   }
   const clampX = (x: number) => Math.min(max, Math.max(min, x))
   const clampY = (y: number) => Math.max(highest, Math.min(lowest, y))
-  const y = clampY(at.y - h - 40)
+  const [rise, aside] = compact.value ? [14, 44] : [40, 110]
+  const y = clampY(at.y - h - rise)
   // On the side with more room, and never over the spot it points to.
-  const sides = [clampX(at.x + 110), clampX(at.x - w - 110)]
+  const sides = [clampX(at.x + aside), clampX(at.x - w - aside)]
   if (at.x < (min + max + w) / 2) sides.reverse()
   const gap = 24
   const clear = (x: number) => x > at.x + gap || x + w < at.x - gap
@@ -514,11 +531,12 @@ const TITLES: Record<Tab, string> = {
 const announcement = computed(() => {
   if (!selected.value) return ''
   const card = isClosed('panel') ? '. La ficha está oculta' : ''
-  return `Elegiste ${selected.value.unit.name}${card}`
+  return `Elegiste ${chosenName.value}${card}`
 })
 
 const tagText = computed(() => {
   const sel = selected.value
+  if (sel?.point) return sel.point.name
   return sel?.unit.parts.find((p) => p.entry === sel.part)?.name ?? sel?.unit.name
 })
 const known = (keys: string[]) => keys.map(atlas.unit).filter((u): u is Unit => u !== undefined)
@@ -526,9 +544,10 @@ const saved = computed(() =>
   status.value === 'ready' && !locks.value.saved ? known(notebook.value.saved) : [],
 )
 const siblings = computed(() => (selected.value ? atlas.sameNerve(selected.value.unit) : []))
+const points = computed(() => (selected.value ? atlas.pointsOf(selected.value.unit) : []))
 const attached = computed(() => known(selected.value?.unit.attached ?? []))
 
-const openUnit = (unit: Unit) => void openKey(unit.key, selected.value?.side || null)
+const openUnit = (unit: { key: string }) => void openKey(unit.key, selected.value?.side || null)
 
 function chooseTool(next: Tool | null) {
   atlas.setTool(next)
@@ -554,7 +573,7 @@ watch(
 function writeAddress() {
   const sel = selected.value
   const { pathname, search } = window.location
-  const hash = sel ? toHash(sel.unit, sel.side) : ''
+  const hash = sel ? toHash(sel.point?.key ?? sel.unit.key, sel.side) : ''
   const query = chosenSex.value ? withSexParam(search, view.value.sex) : search
   if (window.location.hash !== hash || search !== query) {
     window.history.replaceState(window.history.state, '', `${pathname}${query}${hash}`)
@@ -572,13 +591,14 @@ async function readAddress() {
 // The card takes the regions' place. On a phone that means opening the sheet.
 watch(selected, async (now, before) => {
   writeAddress()
-  if (now?.unit !== before?.unit && right.value) right.value.scrollTop = 0
+  const other = now?.unit !== before?.unit || now?.point !== before?.point
+  if (other && right.value) right.value.scrollTop = 0
   if (!compact.value) return
   if (now) {
     sheet.value = isClosed('panel') ? null : 'regions'
     await nextTick()
     layout()
-    if (now.unit !== before?.unit || now.side !== before?.side) atlas.flyToSelected()
+    if (other || now.side !== before?.side) atlas.flyToSelected()
   } else if (before && sheet.value === 'regions' && tab.value === 'regions') {
     sheet.value = null
   }
@@ -740,7 +760,7 @@ onBeforeUnmount(() => {
       class="atlas__search"
       :find="atlas.find"
       :ready="status === 'ready'"
-      :lock="lockOf"
+      :lock="targetLock"
       :shut="!!locks.search"
       @locked="tellFeature('search')"
       @open="sheet = null"
@@ -755,7 +775,7 @@ onBeforeUnmount(() => {
       <span>{{ panelName }}</span><small v-if="selected">Ver ficha</small>
     </button>
     <div v-if="named && selected" class="named">
-      <b>{{ selected.unit.name }}</b>
+      <b>{{ chosenName }}</b>
       <button type="button" @click="showCard">Ver ficha</button>
       <button type="button" @click="atlas.close">Soltar</button>
     </div>
@@ -806,6 +826,7 @@ onBeforeUnmount(() => {
         :insertions="insertions"
         :siblings="siblings"
         :attached="attached"
+        :points="points"
         :note="notebook.notes[selected.unit.key] ?? ''"
         :saved="notebook.saved.includes(selected.unit.key)"
         :locks="locks"

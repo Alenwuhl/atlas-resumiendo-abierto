@@ -9,10 +9,30 @@ import {
   regionInfo,
   systemInfo,
 } from '~/utils/anatomia/catalog'
-import type { AnatomyEngine, Insets, Showing } from '~/utils/anatomia/engine'
-import { MODEL_MANIFEST_URL, STUDY_URL } from '~/utils/anatomia/model.generated'
+import type { AnatomyEngine, Anchor, Insets, Showing, Spot } from '~/utils/anatomia/engine'
+import { MODEL_MANIFEST_URL, ORGANS_URL, STUDY_URL } from '~/utils/anatomia/model.generated'
 import { currentKey } from '~/utils/anatomia/moved'
-import type { Shape } from '~/utils/anatomia/shape'
+import {
+  asUnit,
+  closeUp,
+  jointTurn,
+  type Organs,
+  type OrgansData,
+  type Point,
+  placePoint,
+  portionOf,
+  readOrgans,
+  SAME_AS,
+  type Whole,
+} from '~/utils/anatomia/organs'
+import {
+  type Found,
+  type SearchIndex,
+  search,
+  searchIndex,
+  type Target,
+} from '~/utils/anatomia/search'
+import type { Shape, ShapeGrid } from '~/utils/anatomia/shape'
 import { Shaper } from '~/utils/anatomia/shaper'
 import {
   glows,
@@ -31,12 +51,11 @@ import {
   buildInsertions,
   buildUnits,
   type InsertionPiece,
+  inSex,
+  isExtra,
   piecesOn,
-  type SearchEntry,
   type StudyData,
   sameNerve,
-  search,
-  searchIndex,
   skinTwin,
   type Unit,
   type Units,
@@ -100,6 +119,10 @@ export interface Selection {
   /** Entry of the chosen portion, or null for the whole. */
   part: string | null
   ids: number[]
+  /** The structures of an organ or a set. `unit` is then all of them as one. */
+  whole?: { organ: boolean; units: Unit[] }
+  /** A named spot of `unit`. */
+  point?: Point
 }
 export interface Cut {
   axis: CutAxis
@@ -186,12 +209,15 @@ export function useAtlas({
   let pieces: Piece[] = []
   let units: Units | null = null
   let study: StudyData | null = null
-  let index: SearchEntry[] = []
+  let organs: Organs | null = null
+  let index: SearchIndex | null = null
   let insertionPieces: InsertionPiece[] = []
   let insertionsRequest: Promise<void> | null = null
   let femaleRequest: Promise<void> | null = null
   let skinRequest: Promise<void> | null = null
+  let extraRequest: Promise<void> | null = null
   let shaperRequest: Promise<Shaper> | null = null
+  let grid: ShapeGrid | null = null
   /** The proportions the shared systems have in the engine now. */
   let body: Sex = 'm'
   /** Those systems, as they were downloaded. */
@@ -202,6 +228,8 @@ export function useAtlas({
   let insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
   /** The selected piece is covered, so the rest turns see-through. */
   let cleared = false
+  /** That wasn't enough, or it is inside others: everything else does. */
+  let bare = false
   /** The reader moved the camera since the last framing: don't take it away on resize. */
   let moved = false
   /** Closing the card goes back to the double view it came from. */
@@ -374,8 +402,23 @@ export function useAtlas({
 
   /* ---------- painting ---------- */
 
+  /** The jejunum and the ileum are also stored as one: that one makes way for either. */
+  const insteadOf = (sel: Selection) =>
+    new Set(
+      sel.ids.flatMap((id) => {
+        const whole = SAME_AS[units?.ofPiece(id)?.key ?? '']
+        return units?.find(whole ?? '')?.pieces.map((p) => p.id) ?? []
+      }),
+    )
+
   const focusOf = (sel: Selection | null): Focus | null =>
-    sel && { ids: new Set(sel.ids), system: sel.unit.system, cleared }
+    sel && {
+      ids: new Set(sel.ids),
+      system: sel.whole ? null : sel.unit.system,
+      cleared,
+      bare,
+      instead: insteadOf(sel),
+    }
 
   function repaint() {
     if (!engine) return
@@ -391,6 +434,7 @@ export function useAtlas({
     const focus = focusOf(sel)
     const over = new Set(hovered.value?.ids)
     const attached = insertions.value === 'on' && sel ? sel : null
+    const strength = sel ? highlightOf(sel) : 0
     engine.paint(
       (id) => {
         const piece = pieces[id]
@@ -406,7 +450,7 @@ export function useAtlas({
         return {
           state:
             attached && focus ? stateWithInsertions(piece, focus) : pieceState(piece, v, focus),
-          highlight: focus?.ids.has(id) ? 1 : over.has(id) ? 0.5 : 0,
+          highlight: focus?.ids.has(id) ? strength : over.has(id) ? 0.5 : 0,
           color:
             unit && study ? paletteColor(v.palette, unit, piece.entry, study, nerves.value) : null,
         }
@@ -414,21 +458,30 @@ export function useAtlas({
       {
         focus: sel !== null && !v.isolated && !attached && lookOf(v, sel.ids) === 'solid',
         // The baked shadows assume the whole body around each piece.
-        occlusion: cleared ? 0.25 : v.isolated || v.region || v.seeThrough || attached ? 0.55 : 1,
+        occlusion:
+          cleared || bare ? 0.25 : v.isolated || v.region || v.seeThrough || attached ? 0.55 : 1,
+        behind: bare,
       },
     )
   }
+  /** Several at once keep some of their own colour, to tell them apart. So does what has a spot. */
+  const highlightOf = ({ point, whole }: Selection) =>
+    point || whole?.units.every(isExtra) ? 0.3 : whole ? 0.6 : 1
 
   function show(next: AtlasView) {
+    const before = view.value
     view.value = next
+    const several = selected.value?.whole && organs?.wholes.get(selected.value.unit.key)
+    // The other body has its own pieces of it, or none.
+    if (several && before.sex !== next.sex) selected.value = wholeSelection(several)
     const sel = selected.value
     const focus = focusOf(sel)
-    if (focus && !pieces.some((p) => p && focus.ids.has(p.id) && within(p, next))) deselect()
+    if (focus && !pieces.some((p) => p && focus.ids.has(p.id) && within(p, next, focus))) deselect()
     repaint()
   }
   /** It would show, had they not taken that one away: its card stays, to bring it back. */
-  const within = (piece: Piece, v: AtlasView) =>
-    pieceState(piece, v.hidden.length ? { ...v, hidden: [] } : v) !== HIDDEN
+  const within = (piece: Piece, v: AtlasView, focus: Focus) =>
+    pieceState(piece, v.hidden.length ? { ...v, hidden: [] } : v, focus) !== HIDDEN
 
   function change(next: AtlasView) {
     history.push(view.value)
@@ -442,7 +495,7 @@ export function useAtlas({
     const paintOnly = (test: (piece: Piece) => boolean) =>
       engine?.paint((id) => {
         const piece = pieces[id]
-        return { state: piece && test(piece) ? SOLID : HIDDEN, highlight: 0 }
+        return { state: piece && !piece.extra && test(piece) ? SOLID : HIDDEN, highlight: 0 }
       })
     const { sex } = view.value
     const frames = framesOf(sex)
@@ -488,7 +541,8 @@ export function useAtlas({
       if (!file) throw new Error('anatomy model: no manifest')
       const { from, step, size, scale } = file
       const bytes = await inflate(await download(fileUrl(file.file), signal))
-      return new Shaper({ from, step, size, scale, offsets: new Int16Array(bytes.buffer) })
+      grid = { from, step, size, scale, offsets: new Int16Array(bytes.buffer) }
+      return new Shaper(grid)
     })().catch((error) => {
       shaperRequest = null
       throw error
@@ -626,6 +680,30 @@ export function useAtlas({
     }
   }
 
+  /** What lies inside others, fetched the first time one of them is opened. */
+  async function ensureExtra(): Promise<boolean> {
+    const { signal } = abort
+    extraRequest ??= (async () => {
+      const file = manifest?.extra
+      if (!file) throw new Error('anatomy model: no manifest')
+      const geometry = decodeSystem(await inflate(await download(fileUrl(file.file), signal)))
+      const spread = (entry: ModelEntry, bounds: Bounds) =>
+        spreadOffset(file.entries.find((e) => e === entry)?.system ?? 'o', entry.depth, bounds)
+      await addShared(file, geometry, { spread }, signal)
+      repaint()
+    })()
+    try {
+      await extraRequest
+      return !signal.aborted
+    } catch {
+      if (!signal.aborted) {
+        extraRequest = null
+        toast.error('No pudimos cargar esa estructura. Revisá tu conexión y probá otra vez.')
+      }
+      return false
+    }
+  }
+
   async function ensureFemaleSkin(): Promise<boolean> {
     const { signal } = abort
     skinRequest ??= (async () => {
@@ -712,7 +790,8 @@ export function useAtlas({
   function refreshFrame() {
     if (scene.value) return
     if (selected.value) {
-      engine?.flyToPieces(focusIds(), turn.value)
+      if (selected.value.point) flyToSelected()
+      else engine?.flyToPieces(focusIds(), turn.value)
       return
     }
     frame({ degrees: double.value || tool.value === 'cut' ? undefined : turn.value })
@@ -729,10 +808,11 @@ export function useAtlas({
       return
     }
     try {
-      const [{ AnatomyEngine }, data, cards] = await Promise.all([
+      const [{ AnatomyEngine }, data, cards, names] = await Promise.all([
         import('~/utils/anatomia/engine'),
         json<ModelManifest>(fileUrl(MODEL_MANIFEST_URL), signal),
         json<StudyData>(fileUrl(STUDY_URL), signal),
+        json<OrgansData>(fileUrl(ORGANS_URL), signal),
       ])
       if (signal.aborted) return
       manifest = data
@@ -740,7 +820,8 @@ export function useAtlas({
       pieces = buildPieces(data)
       units = buildUnits(pieces, cards)
       insertionPieces = buildInsertions(data, units)
-      index = searchIndex(units)
+      organs = readOrgans(names, units)
+      index = searchIndex(units, organs, names)
       nerves.value = nerveColors(cards)
       engine = new AnatomyEngine(canvas)
       engine.onContextLost = () => {
@@ -798,6 +879,7 @@ export function useAtlas({
     insertionsRequest = null
     femaleRequest = null
     skinRequest = null
+    extraRequest = null
     void shaperRequest?.then((shaper) => shaper.dispose()).catch(() => {})
     shaperRequest = null
     shared.clear()
@@ -806,6 +888,7 @@ export function useAtlas({
     before = null
     tool.value = null
     cleared = false
+    bare = false
   }
 
   let onDrawn: () => void = () => {}
@@ -892,11 +975,36 @@ export function useAtlas({
     return { unit, side, part, ids: piecesOn(from, side).map((p) => p.id) }
   }
 
+  /** All of an organ, on both sides: what is of this body and open for them. */
+  function wholeSelection(whole: Whole): Selection | null {
+    const { sex } = view.value
+    const own = whole.units.filter((u) => inSex(u, sex) && !closed(u))
+    const parts = own.map((u) => portionOf(whole, u))
+    const unit = asUnit(whole, parts, sex)
+    return (
+      unit && {
+        unit,
+        side: '',
+        part: null,
+        ids: unit.pieces.map((p) => p.id),
+        whole: { organ: whole.organ, units: parts },
+      }
+    )
+  }
+
+  /** Where the chosen spot is on the body on show. */
+  function spotOf(sel: Selection | null): Spot | null {
+    const piece = sel?.point && sel.unit.pieces.find((p) => p.id === sel.ids[0])
+    if (!sel?.point || !piece) return null
+    const place = placePoint(sel.point, piece.side, body === 'f' && !piece.sex ? grid : null)
+    return place && { id: piece.id, ...place }
+  }
+
   /** What to look at: the insertions while they show, or the structure. */
   function focusIds(): number[] {
     const sel = selected.value
     if (!sel) return []
-    if (insertions.value !== 'on') return sel.ids
+    if (insertions.value !== 'on') return sel.whole ? closeUp(sel.unit) : sel.ids
     return sel.unit.insertions.filter((id) => !sel.side || insertionPieces[id]?.side === sel.side)
   }
 
@@ -952,6 +1060,7 @@ export function useAtlas({
 
   function select(next: Selection, { travel = false } = {}) {
     cleared = false
+    bare = next.ids.every((id) => pieces[id]?.extra)
     insertions.value = 'off'
     selected.value = next
     hovered.value = null
@@ -966,15 +1075,35 @@ export function useAtlas({
 
   /** Go and see it, and make way if others are covering it. */
   function flyToSelected() {
-    if (cleared) {
+    const turn = selected.value?.whole && jointTurn(selected.value.unit.key)
+    const inside =
+      turn !== undefined || (selected.value?.ids.every((id) => pieces[id]?.extra) ?? false)
+    if (cleared || bare !== inside) {
       cleared = false
+      bare = inside
       repaint()
     }
-    const share = engine?.flyToPieces(focusIds()) ?? 1
-    if (share < COVERED && insertions.value !== 'on') {
+    if (turn !== undefined && insertions.value !== 'on') {
+      engine?.flyToPieces(focusIds(), turn)
+      return
+    }
+    const spot = spotOf(selected.value)
+    const seen = () =>
+      spot
+        ? (engine?.flyToSpot(spot) ?? true)
+        : (engine?.flyToPieces(focusIds(), undefined, undefined, bare) ?? 1) >= COVERED
+    if (seen() || insertions.value === 'on' || bare) return
+    // The bones stay when the rest makes way, unless they still cover it. A whole organ or a
+    // spot needs them gone from the start.
+    if (!spot && !selected.value?.whole) {
       cleared = true
       repaint()
+      if (seen()) return
+      cleared = false
     }
+    bare = true
+    repaint()
+    seen()
   }
 
   function selectCenter() {
@@ -996,23 +1125,55 @@ export function useAtlas({
   /** Open a structure by its key, from search, a link or another card. */
   async function open(asked: string, side: Side | null = null): Promise<boolean> {
     const key = currentKey(asked)
-    const unit = units?.byKey.get(skinTwin(key, view.value.sex)) ?? units?.byKey.get(key)
-    if (!unit || !(await ensure(unit.system, unit.sex ?? undefined))) return false
-    // Something of the other body brings that whole body, with its skin and its pictures.
-    if (unit.sex && !(await setSex(unit.sex))) return false
+    const whole = organs?.wholes.get(key)
+    if (whole) return openWhole(whole)
+    const point = organs?.points.get(key)
+    const unit = point?.unit ?? units?.byKey.get(skinTwin(key, view.value.sex)) ?? units?.find(key)
+    if (!unit || (point && !point.at) || !(await bring([unit], unit.sex))) return false
     const has = (s: Side) => unit.pieces.some((p) => p.side === s)
-    const on: Side = side && has(side) ? side : has('r') ? 'r' : has('l') ? 'l' : ''
-    const next = selection(unit, on)
+    // The two kidneys aren't alike: a spot of the right one is only there.
+    const only = point && point.side !== 'pair' ? point.side : null
+    const usual = has('r') ? 'r' : has('l') ? 'l' : ''
+    const on: Side = only ?? (side && has(side) ? side : usual)
+    goTo({ ...selection(unit, on), ...(point && { point }) })
+    return true
+  }
+
+  async function openWhole(whole: Whole): Promise<boolean> {
+    const sex = whole.sex ?? view.value.sex
+    if (
+      !(await bring(
+        whole.units.filter((u) => inSex(u, sex) && !closed(u)),
+        whole.sex,
+      ))
+    )
+      return false
+    const next = wholeSelection(whole)
+    if (next) goTo(next)
+    return next !== null
+  }
+
+  /** Download what these need. Something of the other body brings all of that body with it. */
+  async function bring(list: Unit[], sex: Sex | null): Promise<boolean> {
+    const systems = new Set(list.filter((u) => !isExtra(u)).map((u) => u.system))
+    const ready = await Promise.all([
+      ...[...systems].map((key) => ensure(key, sex ?? undefined)),
+      ...(list.some(isExtra) ? [ensureExtra()] : []),
+    ])
+    return ready.every(Boolean) && (!sex || (await setSex(sex)))
+  }
+
+  /** Undo whatever keeps it from showing, and go there. */
+  function goTo(next: Selection) {
     const revealed = revealing(
       view.value,
-      unit.pieces.filter((p) => next.ids.includes(p.id)),
+      next.unit.pieces.filter((p) => next.ids.includes(p.id)),
     )
     if (revealed !== view.value) {
       deselect()
       change(revealed)
     }
     select(next, { travel: true })
-    return true
   }
 
   function choosePart(part: string | null) {
@@ -1028,6 +1189,7 @@ export function useAtlas({
     selected.value = null
     insertions.value = 'off'
     cleared = false
+    bare = false
   }
 
   /** Close the card: isolation ends with it, and the double view comes back. */
@@ -1059,6 +1221,7 @@ export function useAtlas({
     if (look.value === 'veiled') return showSelected()
     // What was transparent to let it be seen comes back: now it is this one that lets through.
     cleared = false
+    bare = false
     change(withGhost(view.value, sel.ids))
   }
   function hideSelected() {
@@ -1066,6 +1229,7 @@ export function useAtlas({
     if (!sel) return
     if (look.value === 'hidden') return showSelected()
     cleared = false
+    bare = false
     change(withHidden(view.value, sel.ids))
   }
   /** As it was before hiding it or making it transparent. */
@@ -1205,7 +1369,9 @@ export function useAtlas({
   }
   /** Hidden or made transparent, of one system. */
   const changedIn = (key: SystemKey) =>
-    [...view.value.hidden, ...view.value.ghosted].filter((id) => pieces[id]?.system === key)
+    [...view.value.hidden, ...view.value.ghosted].filter(
+      (id) => pieces[id]?.system === key && !pieces[id]?.extra,
+    )
   /** How many structures they took away of each system. */
   const altered = computed(() => {
     const count: Partial<Record<SystemKey, number>> = {}
@@ -1288,8 +1454,25 @@ export function useAtlas({
     nerves,
     changingSex,
     setSex,
-    find: (query: string) => search(index, query, view.value.sex),
-    unit: (key: string) => units?.byKey.get(key),
+    find: (query: string): Found =>
+      index ? search(index, query, view.value.sex) : { hits: [], missing: null },
+    unit: (key: string) => units?.find(key),
+    /** What a key of a link or of the search stands for. */
+    target: (key: string): Target | undefined => {
+      const whole = organs?.wholes.get(key)
+      if (whole) return { key, name: whole.name, whole, sex: whole.sex }
+      const point = organs?.points.get(key)
+      if (point) return { key, name: point.name, point, sex: point.unit.sex }
+      const unit = units?.find(key)
+      return unit && { key, name: unit.name, unit, sex: unit.sex }
+    },
+    /** The named spots of a structure. */
+    pointsOf: (unit: Unit) => (organs?.pointsOf(unit.key) ?? []).filter((p) => p.at !== null),
+    /** Where the chosen spot is on the screen. Null when what is chosen isn't one. */
+    spot: (): Anchor | null => {
+      const spot = spotOf(selected.value)
+      return spot && (engine?.spot(spot) ?? null)
+    },
     /** Everything there is to study: what is closed never comes up in a practice. */
     allUnits: () => [...(units?.byKey.values() ?? [])].filter((u) => !closed(u)),
     scene,

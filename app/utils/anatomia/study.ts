@@ -31,7 +31,7 @@ export type Relations = Array<[is: Direction, to: string]>
 
 /** Everything that comes from the book. Units not here have no card yet. */
 export interface StudyData {
-  version: 4
+  version: 5
   /** Muscles as the book counts them, each made of one or more entries of the model. */
   groups: Array<{
     key: string
@@ -47,8 +47,8 @@ export interface StudyData {
   rows: Record<string, CardRow[]>
   /** Former or other names, by unit key. */
   aka: Record<string, string>
-  /** The name the model came with, where the book uses another. By system and entry. */
-  former: Record<string, string>
+  /** The names it had in the model and in the book's last edition. By system and entry. */
+  former: Record<string, string[]>
   /** Muscles attached to each bone, by unit key. */
   attached: Record<string, string[]>
   /** Main function of each muscle entry, according to the model. */
@@ -106,22 +106,31 @@ export const skinTwin = (key: string, sex: Sex): string =>
       ? key.replace(/^p-(?!mujer-)/, FEMALE_SKIN)
       : key.replace(FEMALE_SKIN, 'p-')
 
+/** Inside others, so everything around has to give way to see it. */
+export const isExtra = (unit: Unit) => unit.pieces[0]?.extra === true
+
 export const inSex = (unit: Unit, sex: Sex) => unit.sex === null || unit.sex === sex
 
 export interface Units {
+  /** What there is to study. The practices ask about these, and nothing else. */
   byKey: Map<string, Unit>
+  /** What lies inside others: to find and to look at only. */
+  extras: Map<string, Unit>
+  find: (key: string) => Unit | undefined
   ofPiece: (id: number) => Unit | undefined
 }
 
 export function buildUnits(pieces: Piece[], study: StudyData): Units {
   const groupOf = new Map(study.groups.flatMap((g) => g.entries.map((id) => [id, g] as const)))
   const byKey = new Map<string, Unit>()
+  const extras = new Map<string, Unit>()
   const byPiece = new Map<number, Unit>()
   for (const piece of pieces) {
     if (!piece) continue
     const group = piece.system === 'm' ? groupOf.get(piece.entry) : undefined
     const key = group?.key ?? `${piece.system}-${piece.entry}`
-    let unit = byKey.get(key)
+    const home = piece.extra ? extras : byKey
+    let unit = home.get(key)
     if (!unit) {
       unit = {
         key,
@@ -148,7 +157,7 @@ export function buildUnits(pieces: Piece[], study: StudyData): Units {
           f: study.femaleRelations[key] ?? study.relations[key] ?? [],
         },
       }
-      byKey.set(key, unit)
+      home.set(key, unit)
     }
     if (piece.depth && (!unit.depth || piece.depth < unit.depth)) unit.depth = piece.depth
     for (const region of [piece.region, piece.context])
@@ -158,13 +167,18 @@ export function buildUnits(pieces: Piece[], study: StudyData): Units {
     if (!part) {
       part = { entry: piece.entry, name: piece.name, pieces: [] }
       unit.parts.push(part)
-      const former = study.former[`${piece.system}-${piece.entry}`]
-      if (former) unit.former.push(former)
+      for (const name of study.former[`${piece.system}-${piece.entry}`] ?? [])
+        if (!unit.former.includes(name)) unit.former.push(name)
     }
     part.pieces.push(piece)
     byPiece.set(piece.id, unit)
   }
-  return { byKey, ofPiece: (id) => byPiece.get(id) }
+  return {
+    byKey,
+    extras,
+    find: (key) => byKey.get(key) ?? extras.get(key),
+    ofPiece: (id) => byPiece.get(id),
+  }
 }
 
 
@@ -203,62 +217,9 @@ export function sameNerve(units: Units, unit: Unit): Unit[] {
   return [...units.byKey.values()].filter((u) => u !== unit && u.card?.nerve === nerve)
 }
 
-/* ---------- search ---------- */
-
-/** Lower case and without accents, so "biceps" finds "Bíceps". */
-export const plain = (text: string) => text.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
-
-export interface SearchEntry {
-  unit: Unit
-  name: string
-  text: string
-}
-
-/** Every name a student may know it by: current, former, Latin, and those of its portions. */
-export function searchIndex(units: Units): SearchEntry[] {
-  return [...units.byKey.values()].map((unit) => ({
-    unit,
-    name: plain(unit.name),
-    text: plain(
-      [
-        unit.name,
-        unit.aka,
-        ...unit.former,
-        unit.latin,
-        ...unit.parts.flatMap((p) => [p.name, ...p.pieces.slice(0, 1).map((x) => x.latin)]),
-      ].join(' '),
-    ),
-  }))
-}
-
-export function search(index: SearchEntry[], query: string, sex: Sex = 'm', limit = 9): Unit[] {
-  const words = plain(query).split(/\s+/).filter(Boolean)
-  const first = words[0]
-  if (!first) return []
-  const score = ({ unit, name, text }: SearchEntry) =>
-    (name.startsWith(words.join(' '))
-      ? 0
-      : name.startsWith(first)
-        ? 1
-        : ` ${name}`.includes(` ${first}`)
-          ? 2
-          : ` ${text}`.includes(` ${first}`)
-            ? 3
-            : 5) +
-    (unit.cite ? 0 : 0.6) +
-    (unit.system === 'm' || unit.system === 'h' ? 0 : 0.3) +
-    name.length / 200
-  return index
-    .filter((e) => inSex(e.unit, sex) && words.every((w) => e.text.includes(w)))
-    .map((e) => ({ unit: e.unit, score: score(e) }))
-    .sort((a, b) => a.score - b.score)
-    .slice(0, limit)
-    .map((e) => e.unit)
-}
-
 /* ---------- address of a structure ---------- */
 
-export const toHash = (unit: Unit, side: Side) => `#${unit.key}${side ? `.${side}` : ''}`
+export const toHash = (key: string, side: Side) => `#${key}${side ? `.${side}` : ''}`
 
 export function fromHash(hash: string): { key: string; side: Side | null } | null {
   const match = hash.match(/^#([a-z]-[a-z0-9-]+?)(?:\.([rl]))?$/)

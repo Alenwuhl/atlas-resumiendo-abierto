@@ -51,7 +51,7 @@ export interface InsertionEntry extends ModelEntry {
   kind: 'origin' | 'insertion'
 }
 
-/** The female organs come in one file, whatever their system. */
+/** The female organs come in one file, whatever their system. So does what is inside others. */
 export interface FemaleEntry extends ModelEntry {
   system: SystemKey
 }
@@ -78,13 +78,15 @@ export interface FemaleShape {
 }
 
 export interface ModelManifest {
-  version: 5
+  version: 6
   systems: Record<SystemKey, ModelSystem>
   insertions: Omit<ModelSystem, 'entries'> & { entries: InsertionEntry[] }
   female: Omit<ModelSystem, 'entries'> & { entries: FemaleEntry[] }
   /** Takes the place of the whole skin system. */
   femaleSkin: Omit<ModelSystem, 'entries'> & { entries: FemaleEntry[] }
   femaleShape: FemaleShape
+  /** What lies inside other pieces: downloaded and shown only when somebody asks for it. */
+  extra: Omit<ModelSystem, 'entries'> & { entries: FemaleEntry[] }
 }
 
 /** A structure on one side of the body: the thing a person taps. */
@@ -101,6 +103,8 @@ export interface Piece {
   context?: RegionKey
   sex?: Sex
   sheer?: boolean
+  /** Inside others: hidden until it is chosen, and never part of a practice. */
+  extra?: true
 }
 
 export type Vec3 = [number, number, number]

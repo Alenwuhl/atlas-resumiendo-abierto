@@ -53,7 +53,7 @@ export type SceneFlight = 'stay' | 'all' | 'near' | 'marked'
 export const idsOn = (unit: Unit, side: Side) => piecesOn(unit, side).map((p) => p.id)
 
 export function sceneState(piece: Piece, s: Scene): PieceState {
-  if (piece.sex && piece.sex !== s.sex) return HIDDEN
+  if (piece.extra || (piece.sex && piece.sex !== s.sex)) return HIDDEN
   if (s.show === 'insertions') {
     // The muscle only comes in once it isn't a secret any more.
     if (s.marks.has(piece.id)) return GHOST

@@ -21,6 +21,8 @@ const props = defineProps<{
   siblings: Unit[]
   /** Muscles attached to this bone. */
   attached: Unit[]
+  /** Its named spots. */
+  points: Array<{ key: string; name: string }>
   note: string
   saved: boolean
   locks: Partial<Record<FeatureKey, Lock>>
@@ -33,14 +35,25 @@ defineEmits<{
   close: []
   insertions: []
   part: [entry: string | null]
-  choose: [unit: Unit]
+  choose: [unit: { key: string }]
   note: [text: string]
   save: []
   locked: [key: FeatureKey]
 }>()
 
 const unit = computed(() => props.selection.unit)
+const whole = computed(() => props.selection.whole)
+const inOrder = computed(() =>
+  [...(whole.value?.units ?? [])].sort((a, b) =>
+    a.name.localeCompare(b.name, 'es', { numeric: true }),
+  ),
+)
+const point = computed(() => props.selection.point)
+const name = computed(() => point.value?.name ?? unit.value.name)
+/** One structure, and not several or a spot: what the book says and their notes are about it. */
+const single = computed(() => !whole.value && !point.value)
 const fields = computed(() => {
+  if (!single.value) return []
   const card = unit.value.card
   if (!card) return unit.value.rows.map((r) => ({ label: r.title, text: r.text, dot: '' }))
   const on = props.insertions === 'on'
@@ -57,7 +70,7 @@ onMounted(() => {
   canSpeak.value = 'speechSynthesis' in window
 })
 function speak() {
-  const words = new SpeechSynthesisUtterance(unit.value.name)
+  const words = new SpeechSynthesisUtterance(name.value)
   const spanish = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('es'))
   const voice = ['es-UY', 'es-AR'].flatMap((l) => spanish.filter((v) => v.lang === l))[0]
   words.lang = voice?.lang ?? 'es-UY'
@@ -75,14 +88,16 @@ onBeforeUnmount(() => {
     <div class="card__top">
       <span class="card__system">
         <i :style="{ background: systemInfo[unit.system].color }" aria-hidden="true" />
-        {{ systemInfo[unit.system].one }}, {{ regionInfo[unit.region].name.toLowerCase() }}
+        <template v-if="whole">{{ whole.organ ? 'Órgano entero' : 'Conjunto de estructuras' }}</template>
+        <template v-else>{{ systemInfo[unit.system].one }}, {{ regionInfo[unit.region].name.toLowerCase() }}</template>
       </span>
       <button type="button" class="card__close" @click="$emit('close')">Cerrar</button>
     </div>
-    <h2 id="structure-name" class="card__name">{{ unit.name }}</h2>
-    <p v-if="unit.latin" class="card__latin" lang="la">{{ unit.latin }}</p>
-    <p class="card__side">{{ SIDE_LABELS[selection.side] }}</p>
-    <p v-if="unit.aka" class="card__aka">También llamado: {{ unit.aka }}</p>
+    <h2 id="structure-name" class="card__name">{{ name }}</h2>
+    <p v-if="point ? point.latin : unit.latin" class="card__latin" lang="la">{{ point ? point.latin : unit.latin }}</p>
+    <p v-if="point" class="card__of">Parte de <button type="button" @click="$emit('choose', unit)">{{ unit.name }}</button></p>
+    <p v-if="!whole" class="card__side">{{ SIDE_LABELS[selection.side] }}</p>
+    <p v-if="single && unit.aka" class="card__aka">También llamado: {{ unit.aka }}</p>
 
     <div class="card__actions">
       <button type="button" :aria-pressed="isolated" @click="$emit('isolate')">Aislar</button>
@@ -115,7 +130,11 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <LockBox v-if="locks.cards" name="Ficha del libro" :lock="locks.cards" />
+    <details v-if="whole" class="inner" :open="whole.units.length <= 24">
+      <summary>Sus partes ({{ whole.units.length }})</summary>
+      <UnitChips :units="inOrder" @choose="$emit('choose', $event)" />
+    </details>
+    <LockBox v-if="single && locks.cards" name="Ficha del libro" :lock="locks.cards" />
     <dl v-else-if="fields.length">
       <template v-for="f in fields" :key="f.label">
         <dt><i v-if="f.dot" :class="`dot dot--${f.dot}`" aria-hidden="true" />{{ f.label }}</dt>
@@ -125,7 +144,7 @@ onBeforeUnmount(() => {
     </dl>
 
     <button
-      v-if="unit.insertions.length"
+      v-if="single && unit.insertions.length"
       type="button"
       class="wide"
       :aria-pressed="insertions === 'on'"
@@ -141,7 +160,12 @@ onBeforeUnmount(() => {
       <small>Superficies según el modelo Z-Anatomy.</small>
     </p>
 
-    <template v-if="attached.length">
+    <details v-if="single && points.length" class="inner">
+      <summary>Partes y relieves ({{ points.length }})</summary>
+      <UnitChips :units="points" @choose="$emit('choose', $event)" />
+    </details>
+
+    <template v-if="single && attached.length">
       <h3>Músculos que se insertan acá</h3>
       <UnitChips :units="attached" @choose="$emit('choose', $event)" />
     </template>
@@ -150,7 +174,7 @@ onBeforeUnmount(() => {
       <UnitChips :units="siblings" @choose="$emit('choose', $event)" />
     </template>
 
-    <p v-if="!locks.cards" class="cite">
+    <p v-if="single && !locks.cards" class="cite">
       <template v-if="unit.cite">
         <b>{{ formatCite(unit.cite) }}</b>
         {{ fields.length ? 'Resumido con nuestras palabras a partir del libro.' : 'Página donde el libro trata esta estructura.' }}
@@ -162,9 +186,9 @@ onBeforeUnmount(() => {
       </template>
     </p>
 
-    <label v-if="!locks.saved" class="note-label" for="structure-note">Mi nota</label>
+    <label v-if="single && !locks.saved" class="note-label" for="structure-note">Mi nota</label>
     <textarea
-      v-if="!locks.saved"
+      v-if="single && !locks.saved"
       id="structure-note"
       class="note"
       rows="2"
@@ -174,7 +198,7 @@ onBeforeUnmount(() => {
       @input="$emit('note', ($event.target as HTMLTextAreaElement).value)"
     />
     <div class="foot">
-      <button type="button" class="wide" :aria-pressed="saved" @click="locks.saved ? $emit('locked', 'saved') : $emit('save')">
+      <button v-if="single" type="button" class="wide" :aria-pressed="saved" @click="locks.saved ? $emit('locked', 'saved') : $emit('save')">
         <LockIcon v-if="locks.saved" class="small-lock" />
         {{ saved ? 'Guardada' : 'Guardar para repasar' }}
       </button>
@@ -236,6 +260,41 @@ onBeforeUnmount(() => {
 
 .card__latin {
   font-style: italic;
+}
+
+.card__of button {
+  min-height: 32px;
+  color: var(--rojo-osc);
+  font-weight: 700;
+  text-align: left;
+  text-decoration: underline;
+}
+
+.inner {
+  margin: 14px 0;
+}
+
+.inner summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 14.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.inner summary::before {
+  width: 8px;
+  height: 8px;
+  margin: 0 10px 0 4px;
+  border: solid var(--gris-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+  content: '';
+}
+
+.inner[open] summary::before {
+  transform: rotate(45deg);
 }
 
 .card__actions {
