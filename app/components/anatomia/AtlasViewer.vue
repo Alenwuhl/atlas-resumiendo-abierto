@@ -26,6 +26,7 @@ import LockIcon from './LockIcon.vue'
 import LockNotice from './LockNotice.vue'
 import MomentNotice from './MomentNotice.vue'
 import MoveControls from './MoveControls.vue'
+import PendingCard from './PendingCard.vue'
 import RegionsPanel from './RegionsPanel.vue'
 import SearchBox from './SearchBox.vue'
 import SexSwitch from './SexSwitch.vue'
@@ -67,6 +68,10 @@ const toast = useToast()
 const {
   status,
   progress,
+  searchable,
+  started,
+  pending,
+  pendingProgress,
   view,
   selected,
   trail,
@@ -467,14 +472,14 @@ function down(event: PointerEvent) {
 function up(event: PointerEvent) {
   const start = pressed
   pressed = null
-  if (!start || status.value !== 'ready') return
+  if (!start || !started.value) return
   const at = local(event)
   if (Math.hypot(at.x - start.x, at.y - start.y) > 6) return
   atlas.tap(at.x, at.y, false)
 }
 
 function moveOver(event: PointerEvent) {
-  if (event.pointerType === 'touch' || event.buttons || status.value !== 'ready') return
+  if (event.pointerType === 'touch' || event.buttons || !started.value) return
   if (atlas.engine()?.flying || event.timeStamp - lastHover < 70) return
   lastHover = event.timeStamp
   const at = local(event)
@@ -519,7 +524,8 @@ function globalKey(event: KeyboardEvent) {
     void openSearch()
   }
   if (event.key === 'Escape') {
-    if (trail.value.length) goUp()
+    if (pending.value) atlas.forget()
+    else if (trail.value.length) goUp()
     else if (selected.value) closeCard()
     else sheet.value = null
   }
@@ -554,6 +560,8 @@ const TITLES: Record<Tab, string> = {
 }
 
 const announcement = computed(() => {
+  const wait = pending.value
+  if (wait) return wait.failed ? `No pudimos cargar ${wait.name}` : `Cargando ${wait.name}…`
   if (!selected.value) return ''
   const card = isClosed('panel') ? '. La ficha está oculta' : ''
   return `Elegiste ${chosenName.value}${card}`
@@ -753,9 +761,17 @@ watch(
     if (now && status.value !== 'unsupported' && !practising.value) void retry()
   },
 )
-// The address may already name a structure: open it as soon as there is a body to show it on.
-watch(status, (now) => {
-  if (now === 'ready') void readAddress()
+// The address may already name a structure: its card opens with the names, and what it needs
+// goes first.
+watch(searchable, (now) => {
+  if (now) void readAddress()
+})
+/** On a phone, waiting has its sheet like any other card. */
+watch(pending, (now) => {
+  if (!compact.value) return
+  if (now) sheet.value = isClosed('panel') ? null : 'regions'
+  else if (!selected.value && sheet.value === 'regions' && tab.value === 'regions')
+    sheet.value = null
 })
 
 /** After a lost context the old canvas is spent, so a retry gets a new one. */
@@ -873,6 +889,13 @@ onBeforeUnmount(() => {
       :lock="closed.lock"
       @close="closed = null"
     />
+    <PendingCard
+      v-else-if="pending && !practising && isAway('panel')"
+      class="atlas__closed atlas__closed--wait"
+      :pending="pending"
+      :progress="pendingProgress"
+      @close="atlas.forget"
+    />
     <MomentNotice
       v-else-if="greeting && status === 'ready' && !practising && !selected && !(compact && raised)"
       class="atlas__closed"
@@ -881,7 +904,11 @@ onBeforeUnmount(() => {
       @close="dismiss"
     />
 
-    <div v-if="status !== 'ready'" class="atlas__message">
+    <div v-if="status === 'loading' && started" class="atlas__rest">
+      <p role="status">Cargando el resto del cuerpo</p>
+      <progress :value="progress" max="1" aria-label="Carga del modelo" />
+    </div>
+    <div v-else-if="status !== 'ready'" class="atlas__message">
       <template v-if="status === 'loading'">
         <p class="atlas__title" role="status">Armando el cuerpo</p>
         <progress :value="progress" max="1" aria-label="Carga del modelo" />
@@ -890,7 +917,7 @@ onBeforeUnmount(() => {
       <template v-else-if="status === 'error'">
         <p class="atlas__title" role="alert">No pudimos cargar el modelo</p>
         <p>Revisá tu conexión y probá otra vez.</p>
-        <Button @click="again">Volver a intentar</Button>
+        <Button @click="again">Reintentar</Button>
       </template>
       <template v-else>
         <p class="atlas__title" role="alert">Tu navegador no puede mostrar el modelo 3D</p>
@@ -902,7 +929,7 @@ onBeforeUnmount(() => {
       v-show="!practising && !tight && !isClosed('search')"
       class="atlas__search"
       :find="atlas.find"
-      :ready="status === 'ready'"
+      :ready="searchable"
       :lock="targetLock"
       :shut="!!locks.search"
       @locked="tellFeature('search')"
@@ -960,11 +987,17 @@ onBeforeUnmount(() => {
       ref="right"
       class="panel panel--right"
       :class="{ 'panel--open': raised === 'regions' }"
-      :aria-label="selected ? 'Estructura elegida' : 'Regiones'"
+      :aria-label="selected || pending ? 'Estructura elegida' : 'Regiones'"
     >
       <button v-if="compact" type="button" class="lower" aria-label="Bajar" @click="lower" @pointerdown="hold" @pointerup="lower" />
+      <PendingCard
+        v-if="pending && !practising"
+        :pending="pending"
+        :progress="pendingProgress"
+        @close="atlas.forget"
+      />
       <StructureCard
-        v-if="selected"
+        v-else-if="selected"
         :selection="selected"
         :key="selected.point?.key ?? selected.unit.key"
         :trail="trail"
@@ -1170,6 +1203,37 @@ onBeforeUnmount(() => {
   left: 50%;
   width: min(420px, calc(100% - 24px));
   transform: translateX(-50%);
+}
+
+.atlas__closed--wait {
+  padding: 10px 16px 16px;
+  border-left: 4px solid var(--rojo);
+  border-radius: var(--radius);
+  background: var(--papel);
+  box-shadow: var(--shadow), 0 0 0 1px var(--linea);
+}
+
+.atlas__rest {
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--labels) + 2px);
+  left: calc(var(--left) + (100% - var(--left) - var(--right)) / 2);
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+  padding: 8px 16px 10px;
+  border: 1px solid var(--linea);
+  border-radius: 14px;
+  background: var(--papel);
+  box-shadow: var(--shadow);
+  font-size: 14px;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.atlas__rest progress {
+  width: 200px;
+  accent-color: var(--rojo);
 }
 
 .aside {

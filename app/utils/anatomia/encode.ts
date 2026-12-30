@@ -1,11 +1,52 @@
-import { HEADER_BYTES, MAGIC, type SystemGeometry } from './binary'
+import { checksum, HEADER_BYTES, MAGIC, PACKED, type SystemGeometry } from './binary'
+import { packMesh, type Span } from './mesh'
 
 const zigzag16 = (v: number) => {
   const signed = (v << 16) >> 16
   return ((signed << 1) ^ (signed >> 15)) & 0xffff
 }
 
-/** The inverse of `decodeSystem`, before gzip. */
+/**
+ * The inverse of `decodeSystem`, in the format that takes less. The order of the vertices and
+ * triangles inside each structure changes; none of their values does.
+ */
+export function packSystem(g: SystemGeometry, entries: Array<{ vertices: Span; indices: Span }>) {
+  const spans = spansOf(g, entries)
+  const lengths: number[] = []
+  for (let value of spans.flat()) {
+    for (; value > 127; value = Math.floor(value / 128)) lengths.push((value & 127) | 128)
+    lengths.push(value)
+  }
+  const mesh = packMesh(g, spans)
+  const out = new Uint8Array(HEADER_BYTES + lengths.length + mesh.length)
+  out.set(lengths, HEADER_BYTES)
+  out.set(mesh, HEADER_BYTES + lengths.length)
+  const view = new DataView(out.buffer)
+  view.setUint32(0, PACKED, true)
+  view.setUint32(8, spans.length, true)
+  view.setUint32(4, checksum(out.subarray(8)), true)
+  return out
+}
+
+/** Every vertex and index is in one, also those of nothing in the manifest. */
+function spansOf(g: SystemGeometry, entries: Array<{ vertices: Span; indices: Span }>): Span[] {
+  const spans: Span[] = []
+  let [vertex, index] = [0, 0]
+  const upTo = (v: number, i: number) => {
+    if (v < vertex || i < index) throw new Error('structures out of order')
+    if (v > vertex || i > index) spans.push([v - vertex, i - index])
+    vertex = v
+    index = i
+  }
+  for (const { vertices, indices } of entries) {
+    upTo(vertices[0], indices[0])
+    upTo(vertices[0] + vertices[1], indices[0] + indices[1])
+  }
+  upTo(g.positions.length / 3, g.indices.length)
+  return spans
+}
+
+/** The inverse of `decodeSystem` in the first format, before gzip. */
 export function encodeSystem(g: SystemGeometry): Uint8Array {
   const vertices = g.positions.length / 3
   if (g.normals.length !== vertices * 3 || g.extras.length !== vertices * 2) {

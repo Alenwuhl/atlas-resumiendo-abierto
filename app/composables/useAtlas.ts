@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
-import { decodeSystem, download, inflate, type SystemGeometry } from '~/utils/anatomia/binary'
+import { anyOf, download, inflate, type SystemGeometry } from '~/utils/anatomia/binary'
 import {
   BACKGROUND_SYSTEMS,
   BODY,
@@ -9,6 +9,7 @@ import {
   regionInfo,
   systemInfo,
 } from '~/utils/anatomia/catalog'
+import { Decoder } from '~/utils/anatomia/decoder'
 import type { AnatomyEngine, Anchor, Insets, Pose, Showing, Spot } from '~/utils/anatomia/engine'
 import { MODEL_MANIFEST_URL, ORGANS_URL, STUDY_URL } from '~/utils/anatomia/model.generated'
 import { currentKey } from '~/utils/anatomia/moved'
@@ -119,6 +120,14 @@ import {
 } from '~/utils/anatomia/view'
 
 export type AtlasStatus = 'loading' | 'ready' | 'error' | 'unsupported'
+/** What they asked for and isn't here yet. */
+export interface Pending {
+  name: string
+  failed: boolean
+  /** The files it is waiting for. */
+  files: ModelSystem[]
+  retry: () => void
+}
 /** A structure on one side of the body, whole or one of its portions. */
 export interface Selection {
   unit: Unit
@@ -170,6 +179,8 @@ const REST = 0.35
 const COVERED = 0.4
 /** What a question needs to be fair: this many pixels of what it asks about, and this share of it. */
 const CLEAR = { px: 600, share: 0.5 }
+/** The first thing to be seen of the body. */
+const BONES: SystemKey = 'h'
 /**
  * The layers of the model touch in places, and what is under comes out in spots.
  * The skin wins over all of it, in metres.
@@ -213,7 +224,20 @@ export function useAtlas({
   const session = useSession()
 
   const status = ref<AtlasStatus>('loading')
-  const progress = ref(0)
+  /** There are names to search, and something of the body to see. */
+  const searchable = ref(false)
+  const started = ref(false)
+  /** Bytes in of each file, by its address. */
+  const received = reactive(new Map<string, number>())
+  const share = (files: ModelSystem[]) => {
+    const total = files.reduce((sum, f) => sum + f.bytes, 0)
+    const got = files.reduce((sum, f) => sum + Math.min(f.bytes, received.get(f.file) ?? 0), 0)
+    return total ? got / total : 0
+  }
+  const firstFiles = shallowRef<ModelSystem[]>([])
+  const progress = computed(() => share(firstFiles.value))
+  const pending = shallowRef<Pending | null>(null)
+  const pendingProgress = computed(() => share(pending.value?.files ?? []))
   const view = shallowRef<AtlasView>(initialView())
   const selected = shallowRef<Selection | null>(null)
   const hovered = shallowRef<Selection | null>(null)
@@ -250,6 +274,7 @@ export function useAtlas({
   let skinRequest: Promise<void> | null = null
   let extraRequest: Promise<void> | null = null
   let shaperRequest: Promise<Shaper> | null = null
+  const decoder = new Decoder()
   let grid: ShapeGrid | null = null
   /** The proportions the shared systems have in the engine now. */
   let body: Sex = 'm'
@@ -332,6 +357,7 @@ export function useAtlas({
 
   /** Leave the atlas as it was, to come back to it afterwards. */
   function enterStage(tapped: (sel: Selection) => void) {
+    forget()
     if (!before) {
       setTool(null)
       deselect()
@@ -687,6 +713,41 @@ export function useAtlas({
 
   /* ---------- loading ---------- */
 
+  /** How many of the files they asked for are on their way. */
+  let asked = 0
+  let allIn: () => void = () => {}
+  let bonesIn: () => void = () => {}
+  /** What is coming by itself, to stop it if they ask for something else. */
+  let aside: { file: string; bytes: number; stop: AbortController } | null = null
+
+  /**
+   * Fetch a file of the model. What they ask for goes first: what was coming by itself steps
+   * aside, unless most of it is here, and starts again afterwards.
+   */
+  async function fetchModel(file: ModelSystem, byItself?: AbortController) {
+    if (byItself) aside = { file: file.file, bytes: file.bytes, stop: byItself }
+    else {
+      asked++
+      if (aside && aside.file !== file.file && (received.get(aside.file) ?? 0) < aside.bytes / 2)
+        aside.stop.abort()
+    }
+    const signal = byItself ? anyOf(abort.signal, byItself.signal) : abort.signal
+    received.set(file.file, 0)
+    try {
+      const bytes = await download(
+        fileUrl(file.file),
+        signal,
+        (count) => received.set(file.file, (received.get(file.file) ?? 0) + count),
+        byItself ? 'low' : 'high',
+      )
+      if (file === manifest?.systems[BONES]) bonesIn()
+      return await decoder.run(bytes)
+    } finally {
+      if (byItself) aside = null
+      else if (--asked === 0) allIn()
+    }
+  }
+
   /** What gives the shared systems the proportions of the female body. */
   function loadShaper(): Promise<Shaper> {
     const { signal } = abort
@@ -747,17 +808,21 @@ export function useAtlas({
     for (const file of shared.keys()) engine?.reshape(file, shapes.get(file) ?? null)
   }
 
-  function load(key: SystemKey, onBytes?: (count: number) => void): Promise<void> {
+  function load(key: SystemKey, byItself?: AbortController): Promise<void> {
     const running = requests.get(key)
-    if (running) return running
+    if (running) {
+      // They want what was coming by itself: now nothing stops it.
+      if (!byItself && aside?.file === manifest?.systems[key].file) aside = null
+      return running
+    }
     const { signal } = abort
     const request = (async () => {
       const system = manifest?.systems[key]
       if (!system) throw new Error('anatomy model: no manifest')
       loading.add(key)
-      const geometry = decodeSystem(
-        await inflate(await download(fileUrl(system.file), signal, onBytes)),
-      )
+      const geometry = await fetchModel(system, byItself)
+      // The bones go first: what is around them, floating alone, looks broken.
+      if (key !== BONES && FIRST_SYSTEMS.includes(key)) await requests.get(BONES)
       if (signal.aborted || !engine) return
       const options = {
         dry: key === 'h',
@@ -769,6 +834,7 @@ export function useAtlas({
       else await addShared(system, geometry, options, signal)
       if (signal.aborted) return
       loaded.add(key)
+      started.value = true
       repaint()
     })()
       .catch((error) => {
@@ -795,7 +861,7 @@ export function useAtlas({
       if (key === 'p' ? view.value.sex === 'm' : !systemThumbs[key]) takeThumbnails([key], [])
       return true
     } catch {
-      if (!signal.aborted) {
+      if (!signal.aborted && !told(manifest?.systems[key])) {
         toast.error(`No pudimos cargar: ${systemInfo[key].name}`, {
           action: { label: 'Reintentar', onClick: () => void ensureSystem(key) },
         })
@@ -810,7 +876,7 @@ export function useAtlas({
     femaleRequest ??= (async () => {
       const file = manifest?.female
       if (!file) throw new Error('anatomy model: no manifest')
-      const geometry = decodeSystem(await inflate(await download(fileUrl(file.file), signal)))
+      const geometry = await fetchModel(file)
       if (signal.aborted) return
       engine?.addSystem(file, geometry, {
         spread: (entry, bounds) => {
@@ -826,13 +892,19 @@ export function useAtlas({
     } catch {
       if (!signal.aborted) {
         femaleRequest = null
-        toast.error('No pudimos cargar el modelo de mujer', {
-          action: { label: 'Reintentar', onClick: () => void setSex('f') },
-        })
+        if (!told(manifest?.female)) {
+          toast.error('No pudimos cargar el modelo de mujer', {
+            action: { label: 'Reintentar', onClick: () => void setSex('f') },
+          })
+        }
       }
       return false
     }
   }
+
+  /** The card of what they asked for says that it failed: not twice. */
+  const told = (file: ModelSystem | undefined) =>
+    pending.value?.files.some((f) => f.file === file?.file) ?? false
 
   /** What lies inside others, fetched the first time one of them is opened. */
   async function ensureExtra(): Promise<boolean> {
@@ -840,7 +912,7 @@ export function useAtlas({
     extraRequest ??= (async () => {
       const file = manifest?.extra
       if (!file) throw new Error('anatomy model: no manifest')
-      const geometry = decodeSystem(await inflate(await download(fileUrl(file.file), signal)))
+      const geometry = await fetchModel(file)
       const spread = (entry: ModelEntry, bounds: Bounds) =>
         spreadOffset(file.entries.find((e) => e === entry)?.system ?? 'o', entry.depth, bounds)
       await addShared(file, geometry, { spread }, signal)
@@ -850,10 +922,7 @@ export function useAtlas({
       await extraRequest
       return !signal.aborted
     } catch {
-      if (!signal.aborted) {
-        extraRequest = null
-        toast.error('No pudimos cargar esa estructura. Revisá tu conexión y probá otra vez.')
-      }
+      if (!signal.aborted) extraRequest = null
       return false
     }
   }
@@ -864,7 +933,7 @@ export function useAtlas({
       const file = manifest?.femaleSkin
       if (!file) throw new Error('anatomy model: no manifest')
       loading.add('p')
-      const geometry = decodeSystem(await inflate(await download(fileUrl(file.file), signal)))
+      const geometry = await fetchModel(file)
       if (signal.aborted) return
       engine?.addSystem(file, geometry, {
         spread: (entry, bounds) => spreadOffset('p', entry.depth, bounds),
@@ -879,9 +948,11 @@ export function useAtlas({
     } catch {
       if (!signal.aborted) {
         skinRequest = null
-        toast.error('No pudimos cargar la piel de mujer', {
-          action: { label: 'Reintentar', onClick: () => void ensureFemaleSkin() },
-        })
+        if (!told(manifest?.femaleSkin)) {
+          toast.error('No pudimos cargar la piel de mujer', {
+            action: { label: 'Reintentar', onClick: () => void ensureFemaleSkin() },
+          })
+        }
       }
       return false
     }
@@ -899,7 +970,7 @@ export function useAtlas({
   }
 
   /** Everything one body needs before it can show. A failure is said out loud. */
-  async function prepare(sex: Sex): Promise<boolean> {
+  async function prepare(sex: Sex, still = () => true): Promise<boolean> {
     const { signal } = abort
     changingSex.value = true
     try {
@@ -907,12 +978,13 @@ export function useAtlas({
       const parts = await Promise.all([
         sex === 'm' || ensureFemale(),
         !view.value.systems.p || ensure('p', sex),
+        sex === 'm' || loadShaper().then(() => true),
       ])
-      if (!parts.every(Boolean)) return false
+      if (!parts.every(Boolean) || !still()) return false
       await reshapeTo(sex)
       return !signal.aborted
     } catch {
-      if (!signal.aborted) {
+      if (!signal.aborted && still() && !pending.value) {
         toast.error('No pudimos cargar el cuerpo de mujer', {
           action: { label: 'Reintentar', onClick: () => void setSex(sex) },
         })
@@ -924,9 +996,9 @@ export function useAtlas({
   }
 
   /** Same layers, side and structure, in the other body. */
-  async function setSex(sex: Sex): Promise<boolean> {
+  async function setSex(sex: Sex, still?: () => boolean): Promise<boolean> {
     if (sex === view.value.sex) return true
-    if (!(await prepare(sex))) return false
+    if (!(await prepare(sex, still))) return false
     // They may have turned the skin on meanwhile, and that brought the other body's.
     if (view.value.systems.p && !(await ensure('p', sex))) return false
     const { isolated } = view.value
@@ -957,12 +1029,12 @@ export function useAtlas({
     abort = new AbortController()
     const { signal } = abort
     status.value = 'loading'
-    progress.value = 0
     if (!supported()) {
       status.value = 'unsupported'
       return
     }
     try {
+      decoder.prepare()
       const [{ AnatomyEngine }, data, cards, names] = await Promise.all([
         import('~/utils/anatomia/engine'),
         json<ModelManifest>(fileUrl(MODEL_MANIFEST_URL), signal),
@@ -990,22 +1062,23 @@ export function useAtlas({
       engine.setInsets(insets)
       engine.setDouble(double.value)
 
-      const total = FIRST_SYSTEMS.reduce((sum, key) => sum + data.systems[key].bytes, 0)
-      let received = 0
-      await Promise.all(
-        FIRST_SYSTEMS.map((key) =>
-          load(key, (count) => {
-            received += count
-            progress.value = Math.min(1, received / total)
-          }),
-        ),
-      )
+      frame({ instant: true })
+      firstFiles.value = FIRST_SYSTEMS.map((key) => data.systems[key])
+      searchable.value = true
+      // The bones have the connection to themselves, so there is something to see sooner.
+      const bones = new Promise<void>((done) => {
+        bonesIn = done
+      })
+      await Promise.all([
+        load(BONES),
+        bones.then(() => Promise.all(FIRST_SYSTEMS.map((key) => load(key)))),
+      ])
       if (signal.aborted) return
       takeThumbnails(
         FIRST_SYSTEMS,
         REGIONS.map((r) => r.key),
       )
-      frame({ instant: true })
+      if (!moved && !selected.value) frame({ instant: true })
       status.value = 'ready'
     } catch {
       if (signal.aborted) return
@@ -1015,14 +1088,60 @@ export function useAtlas({
       void session.refresh()
       return
     }
-    for (const key of BACKGROUND_SYSTEMS) {
-      if (signal.aborted) return
-      await ensure(key)
+    await loadRest()
+  }
+
+  /** The rest comes by itself, one at a time, while they look at what is there. */
+  async function loadRest() {
+    if (resting) return
+    resting = true
+    try {
+      await loadEach()
+    } finally {
+      resting = false
     }
+  }
+  let resting = false
+  async function loadEach() {
+    const { signal } = abort
+    for (const key of BACKGROUND_SYSTEMS) {
+      while (!loaded.has(key)) {
+        if (asked) {
+          await new Promise<void>((done) => {
+            allIn = done
+          })
+        }
+        if (signal.aborted) return
+        const stop = new AbortController()
+        try {
+          await load(key, stop)
+          if (signal.aborted) return
+          if (!systemThumbs[key]) takeThumbnails([key], [])
+        } catch {
+          if (signal.aborted) return
+          if (stop.signal.aborted) continue
+          // The connection is gone: one notice, not one for each thing that is left.
+          if (!pending.value) {
+            toast.error('No pudimos terminar de cargar el atlas', {
+              action: { label: 'Reintentar', onClick: () => void loadRest() },
+            })
+          }
+          return
+        }
+      }
+    }
+    decoder.rest()
   }
 
   function stop() {
     abort.abort()
+    allIn()
+    received.clear()
+    firstFiles.value = []
+    searchable.value = false
+    started.value = false
+    pending.value = null
+    decoder.dispose()
     engine?.dispose()
     engine = null
     requests = new Map()
@@ -1208,6 +1327,7 @@ export function useAtlas({
     if (scene.value) return tapScene(engine?.pick(x, y) ?? null)
     const id = engine?.pick(x, y) ?? pickSheer(x, y)
     if (id === null) return view.value.isolated ? undefined : close()
+    forget()
     touch(pieces[id], travel)
   }
 
@@ -1253,6 +1373,7 @@ export function useAtlas({
   async function goBack(level = trail.value.length - 1) {
     const step = trail.value[level]
     if (!step) return
+    forget()
     trail.value = trail.value.slice(0, level)
     history.cut(step.undoSteps)
     undoSteps.value = history.size
@@ -1353,7 +1474,9 @@ export function useAtlas({
       return tapScene(engine?.pickNearCenter(candidate) ?? null)
     }
     const id = engine?.pickCenter() ?? null
-    if (id !== null) touch(pieces[id])
+    if (id === null) return
+    forget()
+    touch(pieces[id])
   }
 
   /** Open a structure by its key, from search, a link or another card: `way` says which. */
@@ -1365,10 +1488,12 @@ export function useAtlas({
     const key = currentKey(asked)
     const whole = organs?.wholes.get(key)
     const from = selected.value && stepFrom(selected.value, way === 'part')
-    if (whole) return openWhole(whole, way, from)
+    const again = () => void open(asked, side, way)
+    if (whole) return openWhole(whole, way, from, again)
     const point = organs?.points.get(key)
     const unit = point?.unit ?? units?.byKey.get(skinTwin(key, view.value.sex)) ?? units?.find(key)
-    if (!unit || (point && !point.at) || !(await bring([unit], unit.sex))) return false
+    if (!unit || (point && !point.at)) return false
+    if (!(await bring(point?.name ?? unit.name, [unit], unit.sex, again))) return false
     const has = (s: Side) => unit.pieces.some((p) => p.side === s)
     // The two kidneys aren't alike: a spot of the right one is only there.
     const only = point && point.side !== 'pair' ? point.side : null
@@ -1378,28 +1503,72 @@ export function useAtlas({
     return true
   }
 
-  async function openWhole(whole: Whole, way: Way, from: Step | null): Promise<boolean> {
+  async function openWhole(
+    whole: Whole,
+    way: Way,
+    from: Step | null,
+    again: () => void,
+  ): Promise<boolean> {
     const sex = whole.sex ?? view.value.sex
-    if (
-      !(await bring(
-        whole.units.filter((u) => inSex(u, sex) && !closed(u)),
-        whole.sex,
-      ))
-    )
-      return false
+    const list = whole.units.filter((u) => inSex(u, sex) && !closed(u))
+    if (!(await bring(whole.name, list, whole.sex, again))) return false
     const next = wholeSelection(whole)
     if (next) goTo(next, way, from)
     return next !== null
   }
 
-  /** Download what these need. Something of the other body brings all of that body with it. */
-  async function bring(list: Unit[], sex: Sex | null): Promise<boolean> {
+  /** Changes each time they choose something: only the last one opens. */
+  let choice = 0
+  /** They went on to something else, or don't want to wait for it any more. */
+  function forget() {
+    choice++
+    pending.value = null
+  }
+
+  /**
+   * Download what these need, and say so meanwhile. Something of the other body brings all of
+   * that body with it. False if it failed, or if they chose something else before it was here.
+   */
+  async function bring(
+    name: string,
+    list: Unit[],
+    sex: Sex | null,
+    retry: () => void,
+  ): Promise<boolean> {
+    forget()
+    const mine = choice
+    const still = () => mine === choice
     const systems = new Set(list.filter((u) => !isExtra(u)).map((u) => u.system))
+    const inside = list.some(isExtra)
+    const files = missing(systems, inside, sex ?? view.value.sex)
+    if (files.length) pending.value = { name, failed: false, files, retry }
     const ready = await Promise.all([
       ...[...systems].map((key) => ensure(key, sex ?? undefined)),
-      ...(list.some(isExtra) ? [ensureExtra()] : []),
+      ...(inside ? [ensureExtra()] : []),
     ])
-    return ready.every(Boolean) && (!sex || (await setSex(sex)))
+    if (!still()) return false
+    const here = ready.every(Boolean) && (!sex || (await setSex(sex, still)))
+    if (!still()) return false
+    if (here) {
+      pending.value = null
+      // The connection is back: what it had cut goes on too.
+      if (status.value === 'ready') void loadRest()
+    } else if (pending.value) pending.value = { ...pending.value, failed: true }
+    return here
+  }
+
+  /** The files that aren't here yet. */
+  function missing(systems: Set<SystemKey>, inside: boolean, sex: Sex): ModelSystem[] {
+    if (!manifest) return []
+    const { extra, female, femaleSkin, systems: all } = manifest
+    const own = sex === 'f'
+    const files = [...systems]
+      .filter((key) => !(own && key === 'p') && !loaded.has(key))
+      .map((key) => all[key])
+    if (inside) files.push(extra)
+    if (own && sex !== view.value.sex) files.push(female)
+    if (own && (systems.has('p') || view.value.systems.p)) files.push(femaleSkin)
+    return files.filter((f) => !engine?.holds(f.file))
   }
 
   /** Undo whatever keeps it from showing, and go there. */
@@ -1428,6 +1597,7 @@ export function useAtlas({
   function choosePart(part: string | null) {
     const sel = selected.value
     if (!sel || part === sel.part) return
+    forget()
     const next = selection(sel.unit, sel.side, part)
     select(next, { travel: true, way: part === null ? 'alone' : sel.part ? 'beside' : 'part' })
   }
@@ -1441,6 +1611,7 @@ export function useAtlas({
 
   /** Close the card: isolation ends with it, and the double view comes back. */
   function close() {
+    forget()
     if (!selected.value) return
     deselect()
     trail.value = []
@@ -1509,7 +1680,7 @@ export function useAtlas({
     insertionsRequest ??= (async () => {
       const file = manifest?.insertions
       if (!file) throw new Error('anatomy model: no manifest')
-      const geometry = decodeSystem(await inflate(await download(fileUrl(file.file), signal)))
+      const geometry = await fetchModel(file)
       await addShared(file, geometry, {}, signal)
     })().catch((error) => {
       insertionsRequest = null
@@ -1668,6 +1839,7 @@ export function useAtlas({
   }
 
   function setRegion(region: RegionKey | null) {
+    forget()
     deselect()
     trail.value = []
     returnToDouble = false
@@ -1698,6 +1870,7 @@ export function useAtlas({
 
   /** All as it was at first. What is isolated stays so: it goes back to how it was isolated. */
   function reset() {
+    forget()
     if (view.value.isolated) {
       setTool(null)
       change(withCleanAside(view.value))
@@ -1718,6 +1891,11 @@ export function useAtlas({
   return {
     status,
     progress,
+    searchable,
+    started,
+    pending,
+    pendingProgress,
+    forget,
     view,
     selected,
     hovered,

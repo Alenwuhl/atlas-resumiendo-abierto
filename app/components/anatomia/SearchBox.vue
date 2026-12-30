@@ -141,7 +141,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
         Ver más resultados ({{ found.hits.length }})
       </button>
       <p v-if="!results.length && !found.missing" class="search__none" role="status">
-        {{ ready ? 'No encontramos esa estructura. Probá con otra palabra.' : 'Esperá a que cargue el modelo.' }}
+        {{ ready ? 'No encontramos esa estructura. Probá con otra palabra.' : 'Cargando los nombres…' }}
       </p>
     </div>
   </div>

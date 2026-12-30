@@ -503,6 +503,11 @@ export class AnatomyEngine {
     })
   }
 
+  /** Whether a file of the model is in. */
+  holds(file: string) {
+    return this.systems.has(file)
+  }
+
   has(id: number) {
     return this.bounds.has(id)
   }

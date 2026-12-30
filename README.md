@@ -24,8 +24,8 @@ npm run dev
 | `app/components/anatomia/` | Pantalla del atlas |
 | `app/composables/` | Estado de la vista |
 
-Los `.bin` están comprimidos con gzip. `binary.ts` explica cómo se leen y `encode.ts`, cómo se
-escriben.
+Los `.bin` están comprimidos sin pérdida con un formato propio, y los pocos que ocupan menos
+así, con gzip. `binary.ts` y `mesh.ts` explican cómo se leen y `encode.ts`, cómo se escriben.
 
 ## Qué no hay
 
