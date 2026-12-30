@@ -6,7 +6,8 @@ export const STATE_ROWS = 32
  *   0  colour, and state (0 hidden, 1 solid, 2 ghost, 3 veil)
  *   1  tendon or cartilage colour, and highlight (0 to 1)
  *   2  fibre direction, and fibre strength (negative: dry, less shine)
- *   3  where it moves to when the pieces are spread apart
+ *   3  where it moves to when the pieces are spread apart, and how far from what is isolated
+ *      it shows, in metres (0: all of it)
  */
 export const STATE_LAYERS = 4
 
@@ -19,11 +20,11 @@ export const VERTEX = `
 attribute float aId;
 attribute vec2 aExtra;
 uniform sampler2D uState;
-uniform float uOffset, uPass, uSpread, uLift, uBehind, uSwell;
+uniform float uOffset, uPass, uSpread, uLift, uBehind, uSwell, uTrim;
 varying vec3 vPos, vPlaced, vNormal, vColor, vTint, vFibre;
 varying vec4 vExtra;
 varying float vVeil;
-flat varying float vId;
+flat varying float vId, vReach;
 void main() {
   float id = aId + uOffset;
   int k = int(id + .5);
@@ -32,15 +33,19 @@ void main() {
   vec4 b = texelFetch(uState, t + ivec2(0, ${STATE_ROWS}), 0);
   vec4 c = texelFetch(uState, t + ivec2(0, ${STATE_ROWS * 2}), 0);
   vId = id;
+  vec4 d = texelFetch(uState, t + ivec2(0, ${STATE_ROWS * 3}), 0) * vec4(1., 1., 1., uTrim);
   bool ghost = a.a > 1.5;
-  if (a.a < .5 || ghost != (uPass > .5)) {
+  // The end of a long one fades out: that stretch is drawn with the ghosts. Below zero, it is it.
+  bool fades = !ghost && d.w > 0. && uPass > .5;
+  vReach = fades ? -d.w : d.w;
+  if (a.a < .5 || (ghost != (uPass > .5) && !fades)) {
     gl_Position = vec4(2., 2., 2., 1.);
     return;
   }
   vVeil = step(2.5, a.a);
   vec4 world = modelMatrix * vec4(position * 1.75 - vec3(.875, .02, .875), 1.);
   vPos = world.xyz;
-  world.xyz += texelFetch(uState, t + ivec2(0, ${STATE_ROWS * 3}), 0).xyz * uSpread;
+  world.xyz += d.xyz * uSpread;
   vNormal = normalize(mat3(modelMatrix) * normal);
   if (b.a > .25) world.xyz -= vNormal * uSwell * (viewMatrix * world).z;
   vPlaced = world.xyz;
@@ -51,7 +56,7 @@ void main() {
   vec4 seen = viewMatrix * world;
   gl_Position = projectionMatrix * seen;
   // Wins over what is this close behind, without moving on screen.
-  seen.z += uLift - (uPass > .5 ? uBehind : 0.);
+  seen.z += uLift - (ghost ? uBehind : 0.);
   vec4 lifted = projectionMatrix * seen;
   gl_Position.z = lifted.z / lifted.w * gl_Position.w;
 }`
@@ -63,13 +68,28 @@ uniform float uCutOn;
 varying vec3 vPlaced;
 bool cutAway() { return uCutOn > .5 && dot(vPlaced, uCut.xyz) > uCut.w; }`
 
+/**
+ * How much of a piece is left here: 1 near what is isolated, 0 past its reach. `uAway` has the
+ * distance to it, in `AWAY_MOST` metres, in the box from `uAwayFrom`, `uAwaySize` metres long.
+ */
+export const AWAY_MOST = 0.15
+const NEAR = `
+uniform highp sampler3D uAway;
+uniform vec3 uAwayFrom, uAwaySize;
+float left(vec3 at, float reach) {
+  if (reach == 0.) return 1.;
+  float away = texture(uAway, (at - uAwayFrom) / uAwaySize).r * ${AWAY_MOST};
+  return 1. - smoothstep(abs(reach) * .68, abs(reach), away);
+}`
+
 export const FRAGMENT = `
 precision highp float;
 uniform float uFocus, uOcclusion, uPass, uBehind;
-uniform vec3 uEye, uKey, uFill;${CUT}
+uniform vec3 uEye, uKey, uFill;${CUT}${NEAR}
 varying vec3 vPos, vNormal, vColor, vTint, vFibre;
 varying vec4 vExtra;
 varying float vVeil;
+flat varying float vReach;
 float hash(vec3 p) {
   p = fract(p * vec3(.1031, .1030, .0973));
   p += dot(p, p.yxz + 33.33);
@@ -85,6 +105,9 @@ float noise(vec3 p) {
 }
 void main() {
   if (cutAway()) discard;
+  float stays = left(vPos, vReach);
+  bool fades = vReach < 0.;
+  if (stays < .02 || (fades ? stays > .97 || !gl_FrontFacing : uPass < .5 && stays <= .97)) discard;
   vec3 V = normalize(uEye - vPlaced), N = normalize(vNormal);
   float highlight = vExtra.z, tendon = smoothstep(.12, .75, vExtra.x);
   float fibre = abs(vExtra.w), shine = vExtra.w < 0. ? .05 : .2;
@@ -133,21 +156,24 @@ void main() {
   // Fainter, for the pieces of a question that keep their own colour.
   else if (highlight > .25) c *= 1. - .6 * pow(1. - nv, 1.8);
   float alpha = 1.;
-  if (uPass > .5) {
+  if (fades) alpha = stays;
+  else if (uPass > .5) {
     float rim = pow(1. - nv, 2.2);
     // A veil is one they made transparent: it keeps its colour, and it has to be seen.
     alpha = mix((.045 + .42 * rim) * (1. - .4 * uBehind), .2 + .5 * rim, vVeil);
     if (vVeil > .5 && highlight > .32) alpha = .5 + .45 * rim;
+    alpha *= stays;
     c = mix(c, vec3(.62, .42, .40), .35 * (1. - vVeil));
   }
   gl_FragColor = vec4(pow(clamp(c, 0., 1.), vec3(1. / 2.2)), alpha);
 }`
 
 export const PICK_FRAGMENT = `
-precision highp float;${CUT}
-flat varying float vId;
+precision highp float;${CUT}${NEAR}
+varying vec3 vPos;
+flat varying float vId, vReach;
 void main() {
-  if (cutAway()) discard;
+  if (cutAway() || left(vPos, vReach) < .3) discard;
   float k = floor(vId + .5) + 1.;
   // How far it is from the eye, in 1/2048 of a metre: enough to know where a pixel is.
   float d = min(65535., floor(2048. / gl_FragCoord.w));

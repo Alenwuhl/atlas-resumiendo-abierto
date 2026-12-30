@@ -18,6 +18,15 @@ export const MAGIC = 0x31414e41 // "ANA1", little-endian
 export const HEADER_BYTES = 12
 export const PACKED = 0x32414e41 // "ANA2"
 
+/** The server answers that there is no such file: the page is of another version of the model. */
+export class MissingFile extends Error {
+  constructor(readonly address: string) {
+    super(`anatomy model: 404 for ${address}`)
+  }
+}
+export const refused = (status: number, address: string) =>
+  status === 404 ? new MissingFile(address) : new Error(`anatomy model: ${status} for ${address}`)
+
 export interface SystemGeometry {
   /** Normalised 0..65535, three per vertex. */
   positions: Uint16Array
@@ -161,7 +170,7 @@ async function receive(
   priority: RequestPriority,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const res = await fetch(url, { signal, priority })
-  if (!res.ok) throw new Error(`anatomy model: ${res.status} for ${url}`)
+  if (!res.ok) throw refused(res.status, url)
   if (!res.body) return new Uint8Array(await res.arrayBuffer())
   const chunks: Uint8Array[] = []
   let total = 0

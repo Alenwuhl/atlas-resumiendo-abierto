@@ -5,6 +5,7 @@ import { chosenTitle, type Tool, useAtlas } from '~/composables/useAtlas'
 import { useAtlasRoom } from '~/composables/useAtlasRoom'
 import { useNotebook } from '~/composables/useNotebook'
 import { REGIONS, regionInfo, SYSTEMS, systemInfo } from '~/utils/anatomia/catalog'
+import { type Comeback, keepComeback, takeComeback } from '~/utils/anatomia/comeback'
 import type { Anchor, Insets } from '~/utils/anatomia/engine'
 import {
   FEATURE_KEYS,
@@ -26,6 +27,7 @@ import LockIcon from './LockIcon.vue'
 import LockNotice from './LockNotice.vue'
 import MomentNotice from './MomentNotice.vue'
 import MoveControls from './MoveControls.vue'
+import OutdatedNotice from './OutdatedNotice.vue'
 import PendingCard from './PendingCard.vue'
 import RegionsPanel from './RegionsPanel.vue'
 import SearchBox from './SearchBox.vue'
@@ -72,6 +74,7 @@ const {
   started,
   pending,
   pendingProgress,
+  outdated,
   view,
   selected,
   trail,
@@ -764,7 +767,35 @@ watch(
 // The address may already name a structure: its card opens with the names, and what it needs
 // goes first.
 watch(searchable, (now) => {
-  if (now) void readAddress()
+  if (now && !coming) void readAddress()
+})
+
+/* ---------- a new version of the atlas ---------- */
+
+const newer = ref(false)
+// Or the owners changed what is open, and then the files only have another address: with it the
+// atlas starts again by itself.
+watch(outdated, async (now) => {
+  newer.value = false
+  if (!now) return
+  await refreshAtlasParts()
+  newer.value = outdated.value
+})
+/** Only they load the page again, so a file that is nowhere can't keep it going round. */
+function update() {
+  keepComeback(atlas.comeback(), () => window.sessionStorage)
+  window.location.reload()
+}
+/** What they were looking at when the page was loaded again. */
+let coming: Comeback | null = null
+watch(status, async (now) => {
+  if (now !== 'ready' || !coming) return
+  const state = coming
+  coming = null
+  if (state.view.sex === 'f' && locks.value.female) state.view.sex = 'm'
+  await atlas.comeBack(state)
+  // It failed before there was anything to look at: the address says what they came for.
+  if (!selected.value) await readAddress()
 })
 /** On a phone, waiting has its sheet like any other card. */
 watch(pending, (now) => {
@@ -807,6 +838,8 @@ onMounted(() => {
   if (right.value) questionObserver.observe(right.value)
   // What the history says of a visit before this one means nothing now.
   window.history.replaceState({ ...window.history.state, atlas: 0 }, '')
+  coming = takeComeback(() => window.sessionStorage)
+  if (coming) atlas.tried(coming)
   window.addEventListener('popstate', popped)
   window.addEventListener('hashchange', readAddress)
   load()
@@ -882,8 +915,14 @@ onBeforeUnmount(() => {
       <button type="button" @click="atlas.wholeBody">Ver todo el cuerpo</button>
     </div>
 
+    <OutdatedNotice
+      v-if="newer && !pending && !practising && status !== 'error'"
+      class="atlas__closed atlas__closed--over"
+      @update="update"
+      @close="newer = false"
+    />
     <LockNotice
-      v-if="closed && !practising"
+      v-else-if="closed && !practising"
       class="atlas__closed"
       :name="closed.name"
       :lock="closed.lock"
@@ -894,6 +933,8 @@ onBeforeUnmount(() => {
       class="atlas__closed atlas__closed--wait"
       :pending="pending"
       :progress="pendingProgress"
+        :outdated="outdated"
+        @update="update"
       @close="atlas.forget"
     />
     <MomentNotice
@@ -913,6 +954,11 @@ onBeforeUnmount(() => {
         <p class="atlas__title" role="status">Armando el cuerpo</p>
         <progress :value="progress" max="1" aria-label="Carga del modelo" />
         <MomentoPegado name="loading" style="--sticker: 110px" />
+      </template>
+      <template v-else-if="status === 'error' && outdated">
+        <p class="atlas__title" role="alert">Hay una versión nueva del atlas</p>
+        <p>Actualizalo para seguir.</p>
+        <Button @click="update">Actualizar</Button>
       </template>
       <template v-else-if="status === 'error'">
         <p class="atlas__title" role="alert">No pudimos cargar el modelo</p>
@@ -977,6 +1023,12 @@ onBeforeUnmount(() => {
         @only="atlas.onlySystem"
         @depth="atlas.setDepth"
         :altered="atlas.altered.value"
+        :nearby="atlas.nearbyCount.value"
+        :nearby-failed="atlas.nearbyFailed.value"
+        :absent="atlas.absent.value"
+        :outdated="outdated"
+        @retry="atlas.findNeighbours"
+        @update="update"
         @every="atlas.setEverySystem"
         @complete="atlas.completeSystem"
       />
@@ -994,6 +1046,8 @@ onBeforeUnmount(() => {
         v-if="pending && !practising"
         :pending="pending"
         :progress="pendingProgress"
+        :outdated="outdated"
+        @update="update"
         @close="atlas.forget"
       />
       <StructureCard
@@ -1211,6 +1265,11 @@ onBeforeUnmount(() => {
   border-radius: var(--radius);
   background: var(--papel);
   box-shadow: var(--shadow), 0 0 0 1px var(--linea);
+}
+
+/* Whatever they were doing, nothing else will load. */
+.atlas__closed.atlas__closed--over {
+  z-index: 12;
 }
 
 .atlas__rest {

@@ -3,15 +3,24 @@ import Button from '~/components/ui/Button.vue'
 import type { Pending } from '~/composables/useAtlas'
 
 // What they chose isn't here yet: its card, already with its name. The atlas says it out loud.
-defineProps<{ pending: Pending; progress: number }>()
-defineEmits<{ close: [] }>()
+defineProps<{
+  pending: Pending
+  progress: number
+  /** It failed because there is a new version of the atlas. */
+  outdated: boolean
+}>()
+defineEmits<{ close: []; update: [] }>()
 </script>
 
 <template>
   <section class="wait" :aria-label="pending.name" :aria-busy="!pending.failed">
     <button type="button" class="wait__close" @click="$emit('close')">{{ pending.failed ? 'Cerrar' : 'Cancelar' }}</button>
     <h2>{{ pending.name }}</h2>
-    <template v-if="pending.failed">
+    <template v-if="pending.failed && outdated">
+      <p><b>Hay una versión nueva del atlas.</b> Actualizalo y se abre {{ pending.name }}.</p>
+      <Button @click="$emit('update')">Actualizar</Button>
+    </template>
+    <template v-else-if="pending.failed">
       <p><b>No pudimos cargar {{ pending.name }}.</b> Revisá tu conexión y probá otra vez.</p>
       <Button @click="pending.retry">Reintentar</Button>
     </template>

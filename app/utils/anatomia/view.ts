@@ -1,10 +1,13 @@
 import { SYSTEMS } from './catalog'
+import { type Neighbours, NOBODY_AROUND } from './neighbours'
 import type { Palette } from './tools'
 import type { Piece, RegionKey, Sex, SystemKey } from './types'
 
 /** What they set around and over what is isolated. The rest of the view waits for them to come out. */
 export interface Aside {
   name: string
+  /** What its neighbours are found by. See `subjectKey`. */
+  key: string
   /** What to frame, when it isn't all of it. */
   near: number[]
   /** Systems shown around it, for context. */
@@ -62,8 +65,9 @@ export const GHOST = 2
 export const VEIL = 3
 export type PieceState = typeof HIDDEN | typeof SOLID | typeof GHOST | typeof VEIL
 
-const aside = (name = '', near: number[] = []): Aside => ({
+const aside = (name = '', near: number[] = [], key = ''): Aside => ({
   name,
+  key,
   near,
   around: [],
   depth: 1,
@@ -94,7 +98,12 @@ export const showsIn = (piece: Piece, region: RegionKey) =>
 /** What goes around it can't hide it: vessels and nerves show as they are, the rest lets it be seen. */
 const THIN: ReadonlySet<SystemKey> = new Set(['a', 'v', 'n', 'l'])
 
-function asideState(piece: Piece, view: AtlasView, focus: Focus | null): PieceState {
+function asideState(
+  piece: Piece,
+  view: AtlasView,
+  focus: Focus | null,
+  around: Neighbours,
+): PieceState {
   const chosen = focus?.ids.has(piece.id) ?? false
   if (view.isolated?.includes(piece.id)) {
     if (view.ghosted.includes(piece.id)) return VEIL
@@ -102,18 +111,23 @@ function asideState(piece: Piece, view: AtlasView, focus: Focus | null): PieceSt
     return view.aside.seeThrough ? VEIL : SOLID
   }
   if (chosen) return view.ghosted.includes(piece.id) ? VEIL : SOLID
-  if (piece.extra || !view.aside.around.includes(piece.system)) return HIDDEN
+  if (!view.aside.around.includes(piece.system) || !around.has(piece.id)) return HIDDEN
   if (piece.system === 'm' && (piece.depth || 3) < view.aside.depth) return HIDDEN
   if (view.ghosted.includes(piece.id)) return VEIL
   if (THIN.has(piece.system)) return SOLID
   return piece.system === 'h' || piece.system === 'c' ? VEIL : GHOST
 }
 
-/** How one piece is drawn. */
-export function pieceState(piece: Piece, view: AtlasView, focus: Focus | null = null): PieceState {
+/** How one piece is drawn. `around` is what goes with what is isolated: nothing else shows with it. */
+export function pieceState(
+  piece: Piece,
+  view: AtlasView,
+  focus: Focus | null = null,
+  around: Neighbours = NOBODY_AROUND,
+): PieceState {
   if (piece.sex && piece.sex !== view.sex) return HIDDEN
   if (view.hidden.includes(piece.id)) return HIDDEN
-  if (view.isolated) return asideState(piece, view, focus)
+  if (view.isolated) return asideState(piece, view, focus, around)
   if (focus?.within?.has(piece.id) && !focus.ids.has(piece.id)) return VEIL
   // Inside others, whatever system or region is on: it shows only while it is the chosen one.
   if (piece.extra) {
@@ -235,10 +249,10 @@ export const withRestored = (v: AtlasView, ids: number[]): AtlasView => ({
 export function withIsolated(
   v: AtlasView,
   ids: number[] | null,
-  { name = '', near = ids ?? [] }: Partial<Pick<Aside, 'name' | 'near'>> = {},
+  { name = '', near = ids ?? [], key = '' }: Partial<Pick<Aside, 'name' | 'near' | 'key'>> = {},
 ): AtlasView {
   const clean = withRestored(v, ids ?? v.isolated ?? [])
-  return { ...clean, isolated: ids, aside: aside(name, near) }
+  return { ...clean, isolated: ids, aside: aside(name, near, key) }
 }
 
 /** As it was when it was isolated. It stays that way: coming out is asked for by its name. */

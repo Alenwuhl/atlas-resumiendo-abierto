@@ -13,6 +13,14 @@ const props = defineProps<{
   locks: Partial<Record<SystemKey, Lock>>
   /** How many structures of each were hidden or made transparent. */
   altered: Partial<Record<SystemKey, number>>
+  /** How many of each go with what is isolated. Null while it isn't known. */
+  nearby: Record<SystemKey, number> | null
+  /** Why there are none, when there is something to say. */
+  absent: Partial<Record<SystemKey, string>>
+  /** It couldn't be downloaded. */
+  nearbyFailed: boolean
+  /** Because there is a new version of the atlas. */
+  outdated: boolean
 }>()
 defineEmits<{
   toggle: [key: SystemKey, on: boolean]
@@ -21,9 +29,21 @@ defineEmits<{
   locked: [key: SystemKey]
   every: [keys: SystemKey[], on: boolean]
   complete: [key: SystemKey]
+  retry: []
+  update: []
 }>()
 
-const open = computed(() => SYSTEMS.map((s) => s.key).filter((key) => !props.locks[key]))
+/** With something isolated, those that have something to add. */
+const open = computed(() =>
+  SYSTEMS.map((s) => s.key).filter(
+    (key) => !props.locks[key] && (!aside.value || Boolean(props.nearby?.[key])),
+  ),
+)
+const none = (key: SystemKey) => aside.value !== null && props.nearby?.[key] === 0
+const waiting = computed(() => aside.value !== null && !props.nearby)
+const nothing = (key: SystemKey, name: string) =>
+  props.absent[key] ??
+  `No hay ${name.toLowerCase().replace(' y ', ' ni ')} junto a ${aside.value} en este modelo`
 const on = computed(() => open.value.filter((key) => showsSystem(props.view, key)).length)
 /** With something isolated, the systems are what goes around it. */
 const aside = computed(() => (props.view.isolated ? props.view.aside.name : null))
@@ -46,7 +66,16 @@ const state = computed(() => {
 </script>
 
 <template>
-  <p v-if="aside" class="around">Prendé un sistema para sumarlo alrededor de <b>{{ aside }}</b>.</p>
+  <p v-if="aside" class="around">Prendé un sistema para sumar lo que va con <b>{{ aside }}</b>. El resto está en Ver todo el cuerpo.</p>
+  <p v-if="aside && nearbyFailed && outdated" class="around around--failed" role="alert">
+    Hay una versión nueva del atlas.
+    <button type="button" @click="$emit('update')">Actualizar</button>
+  </p>
+  <p v-else-if="aside && nearbyFailed" class="around around--failed" role="alert">
+    No pudimos cargar qué va con {{ aside }}.
+    <button type="button" @click="$emit('retry')">Reintentar</button>
+  </p>
+  <p v-else-if="waiting" class="around" role="status">Buscando qué va con {{ aside }}…</p>
   <div v-if="open.length" class="every" role="group" aria-label="Todos los sistemas">
     <span class="every__state" role="status">
       <i :class="`mark mark--${state}`" aria-hidden="true" />
@@ -68,19 +97,21 @@ const state = computed(() => {
           <small>{{ locks[s.key]?.text }}</small>
         </span>
       </button>
-      <div v-else class="system" :class="{ 'system--off': !showsSystem(view, s.key) }">
+      <div v-else class="system" :class="{ 'system--off': !showsSystem(view, s.key) || none(s.key) }">
         <img v-if="thumbs[s.key]" class="system__thumb" :src="thumbs[s.key]" alt="">
         <span v-else class="system__thumb" aria-hidden="true"><i :style="{ background: s.color }" /></span>
         <Switch
           class="system__switch"
-          :model-value="showsSystem(view, s.key)"
+          :model-value="showsSystem(view, s.key) && !none(s.key)"
+          :aria-describedby="aside && nearby ? `goes-with-${s.key}` : undefined"
           :label="s.name"
-          :disabled="loading.has(s.key) && !showsSystem(view, s.key)"
+          :disabled="waiting || none(s.key) || (loading.has(s.key) && !showsSystem(view, s.key))"
           @update:model-value="$emit('toggle', s.key, $event)"
         />
         <button
           type="button"
           class="system__only"
+          :disabled="waiting || none(s.key)"
           :aria-pressed="isOnlySystem(view, s.key)"
           :aria-label="aside ? `Sumar solo: ${s.name}` : `Ver solo: ${s.name}`"
           @click="$emit('only', s.key)"
@@ -88,6 +119,9 @@ const state = computed(() => {
           Solo
         </button>
       </div>
+      <p v-if="aside && nearby && !locks[s.key]" :id="`goes-with-${s.key}`" class="system__note" :class="{ 'system__note--none': none(s.key) }">
+        {{ none(s.key) ? nothing(s.key, s.name) : `${nearby[s.key]} de ${aside}` }}
+      </p>
       <p v-if="loading.has(s.key) && !locks[s.key]" class="system__note" role="status">Cargando…</p>
       <p v-if="missing(s.key)" class="system__part">
         <template v-if="!altered[s.key] && isWrap(s.key)">Transparente, para ver debajo</template>
@@ -120,6 +154,14 @@ const state = computed(() => {
   margin: 0 0 8px;
   font-size: 13px;
   line-height: 1.35;
+}
+
+.around--failed button {
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--rojo-osc);
+  font-weight: 700;
+  text-decoration: underline;
 }
 
 .every {
@@ -311,7 +353,13 @@ const state = computed(() => {
   font-weight: 700;
 }
 
-.system__only:hover {
+.system__only:disabled {
+  border-color: var(--linea);
+  color: var(--gris-ink);
+  cursor: default;
+}
+
+.system__only:hover:not(:disabled) {
   border-color: var(--rojo);
 }
 

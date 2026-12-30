@@ -1,14 +1,17 @@
 import {
   BufferAttribute,
   BufferGeometry,
+  Data3DTexture,
   DataTexture,
   DoubleSide,
   FloatType,
+  LinearFilter,
   Mesh,
   NearestFilter,
   NoBlending,
   NormalBlending,
   PerspectiveCamera,
+  RedFormat,
   RGBAFormat,
   Scene,
   ShaderMaterial,
@@ -21,8 +24,17 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { bestPoint } from './anchor'
 import type { SystemGeometry } from './binary'
+import { distanceField } from './field'
 import { clampTarget } from './limits'
-import { FRAGMENT, PICK_FRAGMENT, STATE_LAYERS, STATE_ROWS, STATE_WIDTH, VERTEX } from './shaders'
+import {
+  AWAY_MOST,
+  FRAGMENT,
+  PICK_FRAGMENT,
+  STATE_LAYERS,
+  STATE_ROWS,
+  STATE_WIDTH,
+  VERTEX,
+} from './shaders'
 import type { Shape } from './shape'
 import type { Bounds, ModelEntry, ModelSystem, Vec3 } from './types'
 import { HIDDEN, type PieceState, SOLID } from './view'
@@ -102,6 +114,8 @@ interface Loaded {
   base: Shape
   position: BufferAttribute
   normal: BufferAttribute
+  /** As downloaded: of each piece, from its first vertex. */
+  indices: Uint16Array
   lift: { value: number }
 }
 
@@ -185,6 +199,16 @@ export interface Pose {
   far: number
 }
 
+function awayTexture(bytes: Uint8Array<ArrayBuffer>, x: number, y: number, z: number) {
+  const texture = new Data3DTexture(bytes, x, y, z)
+  texture.format = RedFormat
+  texture.minFilter = LinearFilter
+  texture.magFilter = LinearFilter
+  texture.unpackAlignment = 1
+  texture.needsUpdate = true
+  return texture
+}
+
 export class AnatomyEngine {
   /** Called after every frame, for overlays that follow the model. */
   onDraw: () => void = () => {}
@@ -212,6 +236,9 @@ export class AnatomyEngine {
   private readonly bounds = new Map<number, Bounds>()
   /** Where each piece goes when the body is spread apart. */
   private readonly homes = new Map<number, Vec3>()
+  /** Up to how far from what is isolated each piece shows, in metres. Without one, all of it. */
+  private reaches: ReadonlyMap<number, number> = new Map()
+  private away: Data3DTexture
   /** Where they go instead, while only some of them are looked at. */
   private arranged: ((id: number) => Vec3) | null = null
   private readonly pickTarget = new WebGLRenderTarget(1, 1)
@@ -278,7 +305,12 @@ export class AnatomyEngine {
     )
     this.stateTexture.minFilter = NearestFilter
     this.stateTexture.magFilter = NearestFilter
+    this.away = awayTexture(new Uint8Array(1), 1, 1, 1)
     this.shared = {
+      uTrim: { value: 0 },
+      uAway: { value: this.away },
+      uAwayFrom: { value: new Vector3() },
+      uAwaySize: { value: new Vector3(1, 1, 1) },
       uState: { value: this.stateTexture },
       uFocus: { value: 0 },
       uOcclusion: { value: 1 },
@@ -360,6 +392,7 @@ export class AnatomyEngine {
       base: { positions, normals },
       position,
       normal,
+      indices,
       lift: { value: lift },
     }
     this.systems.set(system.file, loaded)
@@ -419,7 +452,7 @@ export class AnatomyEngine {
 
   private settlePiece(id: number) {
     const to = this.arranged?.(id) ?? this.homes.get(id) ?? [0, 0, 0]
-    this.state.set([...to, 0], this.texel(id, 3))
+    this.state.set([...to, this.reaches.get(id) ?? 0], this.texel(id, 3))
   }
 
   /** Spread the pieces apart some other way, or back to the usual one with null. */
@@ -429,6 +462,72 @@ export class AnatomyEngine {
     this.revision++
     this.stateTexture.needsUpdate = true
     this.invalidate()
+  }
+
+  /**
+   * Of these pieces, show only what is this near to `from`: a long vessel fades out past the
+   * organ it goes to. Nothing in `reaches`, and all of them show whole again.
+   */
+  trim(from: number[], reaches: ReadonlyMap<number, number>) {
+    const long = new Map([...reaches].filter(([, reach]) => reach > 0))
+    if (!long.size && !this.reaches.size) return
+    if (long.size) this.measureFrom(from, Math.max(...long.values()))
+    this.reaches = long
+    for (const id of this.homes.keys()) this.settlePiece(id)
+    this.stateChanged()
+  }
+
+  /** Whether the long ones fade out. Pictures and practices show them whole. */
+  setTrimmed(on: boolean) {
+    this.setUniform('uTrim', on ? 1 : 0)
+  }
+
+  /** How far everything around some pieces is from them, for the shaders. */
+  private measureFrom(ids: number[], reach: number) {
+    const box = this.boxAround(ids)
+    if (!box) return
+    const { from, step, size, away } = distanceField(
+      box,
+      (add) => {
+        for (const id of ids) this.eachTriangle(id, add)
+      },
+      { margin: reach + 0.01, cubes: 90_000, finest: 0.002 },
+    )
+    const bytes = new Uint8Array(away.length)
+    // The surface runs somewhere in its cube, not through its middle.
+    for (let i = 0; i < away.length; i++)
+      bytes[i] = Math.min(255, (Math.max(0, (away[i] ?? 0) - step / 2) / AWAY_MOST) * 255)
+    this.away.dispose()
+    this.away = awayTexture(bytes, ...size)
+    const { uAway, uAwayFrom, uAwaySize } = this.shared
+    if (uAway) uAway.value = this.away
+    if (uAwayFrom) uAwayFrom.value = new Vector3(...from).subScalar(step / 2)
+    if (uAwaySize) uAwaySize.value = new Vector3(...size).multiplyScalar(step)
+  }
+
+  /** The triangles of a piece, in its place on the body on show. */
+  private eachTriangle(id: number, run: (a: Vec3, b: Vec3, c: Vec3) => void) {
+    for (const { system, position, indices } of this.systems.values()) {
+      const { base, entries } = system
+      const count = entries.length
+      if (id < base || id >= base + count * 2) continue
+      const entry = entries[(id - base) % count]
+      const mirrored = id >= base + count
+      if (!entry || (mirrored && entry.side !== 'pair')) continue
+      const { array } = position
+      const corner = (i: number): Vec3 => {
+        const at = ((indices[i] ?? 0) + entry.vertices[0]) * 3
+        const x = ((array[at] ?? 0) / 65535) * SCALE - ORIGIN[0]
+        return [
+          mirrored ? -x : x,
+          ((array[at + 1] ?? 0) / 65535) * SCALE - ORIGIN[1],
+          ((array[at + 2] ?? 0) / 65535) * SCALE - ORIGIN[2],
+        ]
+      }
+      const [first, length] = entry.indices
+      for (let i = first; i < first + length; i += 3) run(corner(i), corner(i + 1), corner(i + 2))
+      return
+    }
   }
 
   /** The box of each piece in its place, whatever they are spread. */
@@ -574,7 +673,9 @@ export class AnatomyEngine {
       m.mesh.visible = false
       for (let id = m.from; id < m.to; id++) {
         const state = this.state[this.texel(id, 0) + 3] ?? HIDDEN
-        if (state !== HIDDEN && state > SOLID === m.ghost) {
+        // The end of a long solid one is drawn with the ghosts.
+        const fades = m.ghost && (this.state[this.texel(id, 3) + 3] ?? 0) > 0
+        if (state !== HIDDEN && (state > SOLID === m.ghost || fades)) {
           m.mesh.visible = true
           break
         }
@@ -1425,6 +1526,7 @@ export class AnatomyEngine {
     this.bounds.clear()
     this.colors.clear()
     this.stateTexture.dispose()
+    this.away.dispose()
     this.pickTarget.dispose()
     this.probeTarget.dispose()
     this.anchorTarget.dispose()
