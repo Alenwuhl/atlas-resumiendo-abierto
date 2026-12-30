@@ -814,20 +814,33 @@ export class AnatomyEngine {
 
   /**
    * Look at some pieces, from `turn` or from wherever they show best. Returns the
-   * share of them that isn't covered by others from there, 1 when all of it shows.
+   * share of them that isn't covered by others from there, 1 when all of it shows: with a
+   * `turn`, only if it is to be `measured`.
    * With `ownSide`, from the side of the body they are nearest to, rather than its opposite:
    * for when nothing around stays solid, and they would show as well from both.
    */
-  flyToPieces(ids: number[], turn?: number, rise?: number, ownSide = false): number {
+  flyToPieces(
+    ids: number[],
+    turn?: number,
+    rise?: number,
+    { ownSide = false, measured = false } = {},
+  ): number {
     const box = this.boxOf(ids)
     if (!box) return 1
     const center = box.min.clone().add(box.max).multiplyScalar(0.5)
     const size = box.max.clone().sub(box.min)
     let dir = turn === undefined ? null : direction(turn, rise)
     let share = 1
-    if (!dir) {
-      const wanted = new Set(ids)
-      const radius = Math.max(0.05, size.length() / 2)
+    const wanted = new Set(ids)
+    const radius = Math.max(0.05, size.length() / 2)
+    /** What shows from there of what there is to see. */
+    const shareOf = (seen: number, from: Vector3) => {
+      const alone = this.visiblePixels(wanted, center, radius, from, true)
+      return alone ? seen / alone : 1
+    }
+    if (dir) {
+      if (measured) share = shareOf(this.visiblePixels(wanted, center, radius, dir), dir)
+    } else {
       const seen = PROBES.map((p) => this.visiblePixels(wanted, center, radius, p.dir))
       const back = ownSide && this.isBehind(ids, box)
       const score = (i: number) => {
@@ -837,8 +850,7 @@ export class AnatomyEngine {
       }
       const best = PROBES.reduce((top, _, i) => (score(i) > score(top) ? i : top), 0)
       dir = (PROBES[best]?.dir ?? direction(0)).clone()
-      const alone = this.visiblePixels(wanted, center, radius, dir, true)
-      share = alone ? (seen[best] ?? 0) / alone : 1
+      share = shareOf(seen[best] ?? 0, dir)
     }
     const extent = Math.max(this.arranged ? 0.05 : 0.1, size.y, Math.hypot(size.x, size.z))
     // Alone on the sheet it needs no room to know what is around it.
@@ -988,6 +1000,12 @@ export class AnatomyEngine {
     this.camera.lookAt(this.controls.target)
     this.invalidate()
     if (t >= 1) this.flight = null
+  }
+
+  /** Where they are looking from, or will be on arrival, in degrees from the front. */
+  heading(): number {
+    const { offset } = this.pose()
+    return (Math.atan2(offset.x, offset.z) * 180) / Math.PI
   }
 
   get flying() {

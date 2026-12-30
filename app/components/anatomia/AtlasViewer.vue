@@ -856,7 +856,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="atlas" :class="{ 'atlas--practising': practising, 'atlas--named': named, 'atlas--nobar': compact && isClosed('dock') }" :data-status="status" :data-height="lookHeight" :style="{ '--dock': `${dockHeight}px`, '--left': `${sides.left}px`, '--right': `${sides.right}px`, '--labels': `${labelsAt}px`, '--aside': `${asideAt}px` }">
+  <div ref="root" class="atlas" :class="{ 'atlas--practising': practising, 'atlas--named': named, 'atlas--nobar': compact && isClosed('dock') }" :data-status="status" :data-height="lookHeight" :data-turn="turn" :style="{ '--dock': `${dockHeight}px`, '--left': `${sides.left}px`, '--right': `${sides.right}px`, '--labels': `${labelsAt}px`, '--aside': `${asideAt}px` }">
     <canvas
       ref="canvas"
       :key="canvasKey"

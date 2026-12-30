@@ -90,6 +90,7 @@ import {
   partsOffset,
   spreadOffset,
 } from '~/utils/anatomia/tools'
+import { openingTurn } from '~/utils/anatomia/turns'
 import {
   type Bounds,
   type Frame,
@@ -787,7 +788,7 @@ export function useAtlas({
   }
   /** What to frame of it: the part they are looking at, or all of it. */
   const asideIds = () => (selected.value && !isAround() ? focusIds() : view.value.aside.near)
-  function flyToAside(degrees: number | undefined = turn.value) {
+  function flyToAside(degrees: number | undefined = heading()) {
     const { turn: at, rise } = tool.value === 'cut' ? cutView() : { turn: degrees, rise: undefined }
     engine?.flyToPieces(asideIds(), at, rise)
   }
@@ -1151,10 +1152,10 @@ export function useAtlas({
     if (scene.value) return
     if (selected.value) {
       if (selected.value.point) flyToSelected()
-      else engine?.flyToPieces(focusIds(), turn.value)
+      else engine?.flyToPieces(focusIds(), heading())
       return
     }
-    frame({ degrees: double.value || tool.value === 'cut' ? undefined : turn.value })
+    frame({ degrees: double.value || tool.value === 'cut' ? undefined : heading() })
   }
 
   async function start(canvas: HTMLCanvasElement) {
@@ -1317,6 +1318,9 @@ export function useAtlas({
     engine?.setDouble(double.value)
   }
 
+  /** From where they look, or will when the camera gets there: asked halfway, it isn't lost. */
+  const heading = () => engine?.heading() ?? 0
+
   const cutView = () => cutTurn(cut.value.axis, cut.value.flipped)
 
   /** Fit the region on screen, or the whole body. A cut chooses its own angle. */
@@ -1371,7 +1375,7 @@ export function useAtlas({
       return
     }
     if (status.value === 'ready' && !selected.value && !moved) {
-      frame({ degrees: double.value || tool.value === 'cut' ? undefined : turn.value, instant })
+      frame({ degrees: double.value || tool.value === 'cut' ? undefined : heading(), instant })
     }
   }
 
@@ -1590,10 +1594,20 @@ export function useAtlas({
       return
     }
     const spot = spotOf(selected.value)
+    // Always from the same side, on any screen and whatever else is on show.
+    const opening = selected.value && openingTurn(selected.value.unit, selected.value.side)
     const seen = () =>
       spot
         ? (engine?.flyToSpot(spot) ?? true)
-        : (engine?.flyToPieces(focusIds(), undefined, undefined, bare) ?? 1) >= COVERED
+        : (engine?.flyToPieces(
+            focusIds(),
+            opening ?? undefined,
+            opening === null ? undefined : 0.12,
+            {
+              ownSide: bare,
+              measured: true,
+            },
+          ) ?? 1) >= COVERED
     if (seen() || insertions.value === 'on' || bare) return
     // The bones stay when the rest makes way, unless they still cover it. A whole organ or a
     // spot needs them gone from the start.
