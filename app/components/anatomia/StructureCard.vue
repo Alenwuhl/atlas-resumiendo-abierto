@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { Selection } from '~/composables/useAtlas'
+import type { Selection, Step } from '~/composables/useAtlas'
 import { regionInfo, SIDE_LABELS, systemInfo } from '~/utils/anatomia/catalog'
 import { NOTE_MAX } from '~/utils/anatomia/notebook'
+import { byName } from '~/utils/anatomia/organs'
 import type { FeatureKey, Lock } from '~/utils/anatomia/parts'
 import { formatCite, type Unit } from '~/utils/anatomia/study'
 import type { Look } from '~/utils/anatomia/view'
 import LockBox from './LockBox.vue'
 import LockIcon from './LockIcon.vue'
 import UnitChips from './UnitChips.vue'
+import WayBack from './WayBack.vue'
 
 const props = defineProps<{
   selection: Selection
+  trail: Step[]
+  /** The other parts of what this one is part of. */
+  beside: Array<{ key: string; name: string }>
   isolated: boolean
   look: Look
   /** All of it is past the cut. */
@@ -36,6 +41,8 @@ defineEmits<{
   insertions: []
   part: [entry: string | null]
   choose: [unit: { key: string }]
+  back: [level: number]
+  beside: [item: { key: string; name: string }]
   note: [text: string]
   save: []
   locked: [key: FeatureKey]
@@ -43,11 +50,7 @@ defineEmits<{
 
 const unit = computed(() => props.selection.unit)
 const whole = computed(() => props.selection.whole)
-const inOrder = computed(() =>
-  [...(whole.value?.units ?? [])].sort((a, b) =>
-    a.name.localeCompare(b.name, 'es', { numeric: true }),
-  ),
-)
+const inOrder = computed(() => byName(whole.value?.units ?? []))
 const point = computed(() => props.selection.point)
 const name = computed(() => point.value?.name ?? unit.value.name)
 /** One structure, and not several or a spot: what the book says and their notes are about it. */
@@ -85,6 +88,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="card" aria-labelledby="structure-name">
+    <WayBack :selection="selection" :trail="trail" :beside="beside" @back="$emit('back', $event)" @beside="$emit('beside', $event)" />
     <div class="card__top">
       <span class="card__system">
         <i :style="{ background: systemInfo[unit.system].color }" aria-hidden="true" />
@@ -95,7 +99,7 @@ onBeforeUnmount(() => {
     </div>
     <h2 id="structure-name" class="card__name">{{ name }}</h2>
     <p v-if="point ? point.latin : unit.latin" class="card__latin" lang="la">{{ point ? point.latin : unit.latin }}</p>
-    <p v-if="point" class="card__of">Parte de <button type="button" @click="$emit('choose', unit)">{{ unit.name }}</button></p>
+    <p v-if="point && !trail.at(-1)?.part" class="card__of">Parte de <button type="button" @click="$emit('choose', unit)">{{ unit.name }}</button></p>
     <p v-if="!whole" class="card__side">{{ SIDE_LABELS[selection.side] }}</p>
     <p v-if="single && unit.aka" class="card__aka">También llamado: {{ unit.aka }}</p>
 
@@ -104,7 +108,7 @@ onBeforeUnmount(() => {
       <button type="button" :aria-pressed="look === 'veiled'" @click="locks.sheer ? $emit('locked', 'sheer') : $emit('ghost')">Transparentar<LockIcon v-if="locks.sheer" class="small-lock" /></button>
       <button type="button" :aria-pressed="look === 'hidden'" @click="$emit('hide')">Ocultar</button>
     </div>
-    <p v-if="look !== 'solid' && !isolated" class="state" role="status">
+    <p v-if="look !== 'solid'" class="state" role="status">
       <span>
         <b>{{ look === 'hidden' ? 'Oculta' : 'Transparente' }}</b>
         {{ look === 'hidden' ? 'No está en el modelo.' : 'Podés tocar lo que tiene detrás.' }}

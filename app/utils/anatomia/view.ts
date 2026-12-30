@@ -2,6 +2,18 @@ import { SYSTEMS } from './catalog'
 import type { Palette } from './tools'
 import type { Piece, RegionKey, Sex, SystemKey } from './types'
 
+/** What they set around and over what is isolated. The rest of the view waits for them to come out. */
+export interface Aside {
+  name: string
+  /** What to frame, when it isn't all of it. */
+  near: number[]
+  /** Systems shown around it, for context. */
+  around: SystemKey[]
+  depth: number
+  seeThrough: boolean
+  palette: Palette
+}
+
 /** What the reader chose to see. Plain data, so undo is keeping the previous value. */
 export interface AtlasView {
   systems: Record<SystemKey, boolean>
@@ -12,6 +24,8 @@ export interface AtlasView {
   ghosted: number[]
   /** When set, only these pieces show. */
   isolated: number[] | null
+  /** How it is looked at. It means nothing while nothing is isolated. */
+  aside: Aside
   /** Soft tissue turns transparent, to see the rest through it. */
   seeThrough: boolean
   /** Skin and fasciae let the rest be seen: with everything on, they are all there would be. */
@@ -31,6 +45,8 @@ export interface Focus {
   bare?: boolean
   /** Pieces that are the same as the chosen one, drawn whole: they would show through it. */
   instead?: ReadonlySet<number>
+  /** It is a part of these: the others stay as a veil, to know where it is. */
+  within?: ReadonlySet<number>
 }
 
 /** What transparency applies to: what wraps or fills the body. */
@@ -46,6 +62,15 @@ export const GHOST = 2
 export const VEIL = 3
 export type PieceState = typeof HIDDEN | typeof SOLID | typeof GHOST | typeof VEIL
 
+const aside = (name = '', near: number[] = []): Aside => ({
+  name,
+  near,
+  around: [],
+  depth: 1,
+  seeThrough: false,
+  palette: 'natural',
+})
+
 export function initialView(sex: Sex = 'm'): AtlasView {
   return {
     systems: Object.fromEntries(SYSTEMS.map((s) => [s.key, s.on])) as Record<SystemKey, boolean>,
@@ -54,6 +79,7 @@ export function initialView(sex: Sex = 'm'): AtlasView {
     hidden: [],
     ghosted: [],
     isolated: null,
+    aside: aside(),
     seeThrough: false,
     sheerWraps: false,
     palette: 'natural',
@@ -65,11 +91,30 @@ export function initialView(sex: Sex = 'm'): AtlasView {
 export const showsIn = (piece: Piece, region: RegionKey) =>
   piece.region === region || piece.context === region
 
+/** What goes around it can't hide it: vessels and nerves show as they are, the rest lets it be seen. */
+const THIN: ReadonlySet<SystemKey> = new Set(['a', 'v', 'n', 'l'])
+
+function asideState(piece: Piece, view: AtlasView, focus: Focus | null): PieceState {
+  const chosen = focus?.ids.has(piece.id) ?? false
+  if (view.isolated?.includes(piece.id)) {
+    if (view.ghosted.includes(piece.id)) return VEIL
+    if (focus?.within) return chosen ? SOLID : VEIL
+    return view.aside.seeThrough ? VEIL : SOLID
+  }
+  if (chosen) return view.ghosted.includes(piece.id) ? VEIL : SOLID
+  if (piece.extra || !view.aside.around.includes(piece.system)) return HIDDEN
+  if (piece.system === 'm' && (piece.depth || 3) < view.aside.depth) return HIDDEN
+  if (view.ghosted.includes(piece.id)) return VEIL
+  if (THIN.has(piece.system)) return SOLID
+  return piece.system === 'h' || piece.system === 'c' ? VEIL : GHOST
+}
+
 /** How one piece is drawn. */
 export function pieceState(piece: Piece, view: AtlasView, focus: Focus | null = null): PieceState {
   if (piece.sex && piece.sex !== view.sex) return HIDDEN
   if (view.hidden.includes(piece.id)) return HIDDEN
-  if (view.isolated) return view.isolated.includes(piece.id) ? SOLID : HIDDEN
+  if (view.isolated) return asideState(piece, view, focus)
+  if (focus?.within?.has(piece.id) && !focus.ids.has(piece.id)) return VEIL
   // Inside others, whatever system or region is on: it shows only while it is the chosen one.
   if (piece.extra) {
     if (!focus?.ids.has(piece.id)) return HIDDEN
@@ -98,38 +143,54 @@ export const stateWithInsertions = (piece: Piece, focus: Focus): PieceState =>
   focus.ids.has(piece.id) ? GHOST : piece.system === 'h' ? SOLID : HIDDEN
 
 /** Every system at once, with nothing missing inside them. The ones that are locked stay as they are. */
-export const withEverySystem = (v: AtlasView, keys: SystemKey[], on: boolean): AtlasView => ({
+export const withEverySystem = (v: AtlasView, keys: SystemKey[], on: boolean): AtlasView =>
+  v.isolated
+    ? withAside(v, { around: on ? keys : [], depth: 1 })
+    : {
+        ...v,
+        systems: { ...v.systems, ...Object.fromEntries(keys.map((key) => [key, on])) },
+        ...(on && { depth: 1, hidden: [], ghosted: [], sheerWraps: true }),
+      }
+
+const withAside = (v: AtlasView, next: Partial<Aside>): AtlasView => ({
   ...v,
-  isolated: null,
-  systems: { ...v.systems, ...Object.fromEntries(keys.map((key) => [key, on])) },
-  ...(on && { depth: 1, hidden: [], ghosted: [], sheerWraps: true }),
+  aside: { ...v.aside, ...next },
 })
 
-/** Isolation would swallow the change, so choosing systems, regions or depth ends it. */
-export const withSystem = (v: AtlasView, key: SystemKey, on: boolean): AtlasView => ({
-  ...v,
-  isolated: null,
-  // Asked for by its name, it comes whole.
-  sheerWraps: v.sheerWraps && !(on && isWrap(key)),
-  systems: { ...v.systems, [key]: on },
-})
+/** The systems on show: with something isolated, those around it. */
+export const showsSystem = (v: AtlasView, key: SystemKey) =>
+  v.isolated ? v.aside.around.includes(key) : v.systems[key]
+
+/** With something isolated, a system is added around it or taken away. */
+export const withSystem = (v: AtlasView, key: SystemKey, on: boolean): AtlasView =>
+  v.isolated
+    ? withAside(v, {
+        around: [...v.aside.around.filter((k) => k !== key), ...(on ? [key] : [])],
+      })
+    : {
+        ...v,
+        // Asked for by its name, it comes whole.
+        sheerWraps: v.sheerWraps && !(on && isWrap(key)),
+        systems: { ...v.systems, [key]: on },
+      }
 
 export const isOnlySystem = (v: AtlasView, key: SystemKey) =>
-  SYSTEMS.every((s) => v.systems[s.key] === (s.key === key))
+  SYSTEMS.every((s) => showsSystem(v, s.key) === (s.key === key))
 
 /** Show one system alone, or go back to the usual set when it already is. */
 export function withOnlySystem(v: AtlasView, key: SystemKey): AtlasView {
+  if (v.isolated) return withAside(v, { around: isOnlySystem(v, key) ? [] : [key] })
   const systems = isOnlySystem(v, key)
     ? initialView(v.sex).systems
     : (Object.fromEntries(SYSTEMS.map((s) => [s.key, s.key === key])) as Record<SystemKey, boolean>)
-  return { ...v, isolated: null, sheerWraps: false, systems }
+  return { ...v, sheerWraps: false, systems }
 }
 
-export const withDepth = (v: AtlasView, depth: number): AtlasView => ({
-  ...v,
-  isolated: null,
-  depth: Math.min(3, Math.max(1, Math.round(depth))),
-})
+export const depthOf = (v: AtlasView) => (v.isolated ? v.aside.depth : v.depth)
+export function withDepth(v: AtlasView, to: number): AtlasView {
+  const depth = Math.min(3, Math.max(1, Math.round(to)))
+  return v.isolated ? withAside(v, { depth }) : { ...v, depth }
+}
 
 export const withRegion = (v: AtlasView, region: RegionKey | null): AtlasView => ({
   ...v,
@@ -139,14 +200,12 @@ export const withRegion = (v: AtlasView, region: RegionKey | null): AtlasView =>
 
 export const withHidden = (v: AtlasView, ids: number[]): AtlasView => ({
   ...v,
-  isolated: null,
   hidden: [...new Set([...v.hidden, ...ids])],
   ghosted: v.ghosted.filter((id) => !ids.includes(id)),
 })
 
 export const withGhost = (v: AtlasView, ids: number[]): AtlasView => ({
   ...v,
-  isolated: null,
   ghosted: [...new Set([...v.ghosted, ...ids])],
   hidden: v.hidden.filter((id) => !ids.includes(id)),
 })
@@ -169,21 +228,33 @@ export const withRestored = (v: AtlasView, ids: number[]): AtlasView => ({
   ghosted: v.ghosted.filter((id) => !ids.includes(id)),
 })
 
-export const withIsolated = (v: AtlasView, ids: number[] | null): AtlasView => ({
-  ...v,
-  isolated: ids,
-})
+/**
+ * Leave these alone on the sheet, or bring the whole body back with null. Whatever was hidden
+ * or made transparent among them comes back too, on the way in and on the way out.
+ */
+export function withIsolated(
+  v: AtlasView,
+  ids: number[] | null,
+  { name = '', near = ids ?? [] }: Partial<Pick<Aside, 'name' | 'near'>> = {},
+): AtlasView {
+  const clean = withRestored(v, ids ?? v.isolated ?? [])
+  return { ...clean, isolated: ids, aside: aside(name, near) }
+}
 
-export const withSeeThrough = (v: AtlasView, on: boolean): AtlasView => ({
-  ...v,
-  isolated: null,
-  seeThrough: on,
-})
+/** As it was when it was isolated. It stays that way: coming out is asked for by its name. */
+export const withCleanAside = (v: AtlasView): AtlasView =>
+  v.isolated ? withIsolated(v, v.isolated, v.aside) : v
+
+export const seesThrough = (v: AtlasView) => (v.isolated ? v.aside.seeThrough : v.seeThrough)
+export const withSeeThrough = (v: AtlasView, on: boolean): AtlasView =>
+  v.isolated ? withAside(v, { seeThrough: on }) : { ...v, seeThrough: on }
 
 /** Isolated or picked pieces may not exist in the other body. */
 export const withSex = (v: AtlasView, sex: Sex): AtlasView => ({ ...v, isolated: null, sex })
 
-export const withPalette = (v: AtlasView, palette: Palette): AtlasView => ({ ...v, palette })
+export const paletteOf = (v: AtlasView) => (v.isolated ? v.aside.palette : v.palette)
+export const withPalette = (v: AtlasView, palette: Palette): AtlasView =>
+  v.isolated ? withAside(v, { palette }) : { ...v, palette }
 
 /** Undo whatever keeps these pieces from showing. The same view when nothing does. */
 export function revealing(v: AtlasView, pieces: Piece[]): AtlasView {
@@ -194,6 +265,7 @@ export function revealing(v: AtlasView, pieces: Piece[]): AtlasView {
   if (sex && sex !== next.sex) next = withSex(next, sex)
   if (next.isolated && !ids.every((id) => next.isolated?.includes(id)))
     next = withIsolated(next, null)
+  if (next.isolated) return withRestored(next, ids)
   // What is inside others doesn't need its system on.
   const own = pieces.filter((p) => !p.extra)
   for (const { system } of own) {
@@ -217,6 +289,11 @@ export class History<T> {
 
   get size() {
     return this.past.length
+  }
+
+  /** Forget the last ones, down to this many. */
+  cut(size: number) {
+    this.past.length = Math.min(this.past.length, size)
   }
 
   push(value: T) {

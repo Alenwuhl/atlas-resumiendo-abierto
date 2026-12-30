@@ -58,6 +58,10 @@ export interface Point {
   at: Vec3 | null
   normal: Vec3
 }
+/** The order the parts are listed in. */
+export const byName = <T extends { name: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }))
+
 export interface Organs {
   wholes: Map<string, Whole>
   points: Map<string, Point>

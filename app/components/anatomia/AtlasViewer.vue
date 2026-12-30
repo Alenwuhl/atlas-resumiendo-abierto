@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MomentoPegado from '~/components/MomentoPegado.vue'
-import { type Tool, useAtlas } from '~/composables/useAtlas'
+import { chosenTitle, type Tool, useAtlas } from '~/composables/useAtlas'
 import { useAtlasRoom } from '~/composables/useAtlasRoom'
 import { useNotebook } from '~/composables/useNotebook'
 import { REGIONS, regionInfo, SYSTEMS, systemInfo } from '~/utils/anatomia/catalog'
@@ -21,6 +21,7 @@ import type { Target } from '~/utils/anatomia/search'
 import { readSex, rememberSex, withSexParam } from '~/utils/anatomia/sex'
 import { fromHash, inSex, toHash, type Unit } from '~/utils/anatomia/study'
 import type { RegionKey, Sex, Side, SystemKey } from '~/utils/anatomia/types'
+import { paletteOf, seesThrough } from '~/utils/anatomia/view'
 import LockIcon from './LockIcon.vue'
 import LockNotice from './LockNotice.vue'
 import MomentNotice from './MomentNotice.vue'
@@ -62,11 +63,13 @@ const atlas = useAtlas({
 })
 const { notebook, setNote, toggleSaved } = useNotebook()
 const { confirm } = useConfirm()
+const toast = useToast()
 const {
   status,
   progress,
   view,
   selected,
+  trail,
   hovered,
   double,
   turn,
@@ -152,7 +155,11 @@ async function showCard() {
   setClosed(['panel'], false)
   sheet.value = 'regions'
 }
-const chosenName = computed(() => selected.value?.point?.name ?? selected.value?.unit.name ?? '')
+const chosenName = computed(() => (selected.value ? chosenTitle(selected.value) : ''))
+const upName = computed(() => {
+  const step = trail.value.at(-1)
+  return step ? chosenTitle(step.selection) : ''
+})
 const panelName = computed(() => {
   if (practising.value) return 'Ver la pregunta'
   if (selected.value) return chosenName.value
@@ -170,7 +177,7 @@ const isOpen = (b: (typeof BAR)[number]) =>
 
 async function toggleSheet(b: (typeof BAR)[number]) {
   const open = isOpen(b)
-  if (b.tab && selected.value) atlas.close()
+  if (b.tab && selected.value) closeCard()
   if (b.tab) tab.value = b.tab
   // Closing the card closes its sheet a moment later.
   await nextTick()
@@ -211,14 +218,18 @@ const tellFeature = (key: FeatureKey) => tell(FEATURES[key].name, locks.value[ke
 const tellSystem = (key: SystemKey) => tell(systemInfo[key].name, systemLocks.value[key])
 
 /** Everything that opens a structure by its name comes through here. */
-async function openKey(key: string, side: Side | null = null): Promise<boolean> {
+async function openKey(
+  key: string,
+  side: Side | null = null,
+  way?: Parameters<typeof atlas.open>[2],
+): Promise<boolean> {
   const target = atlas.target(key)
   const lock = target && targetLock(target)
   if (target && lock) {
     tell(target.name, lock)
     return false
   }
-  return atlas.open(key, side)
+  return atlas.open(key, side, way)
 }
 watch([selected, () => view.value.region, tab], () => {
   closed.value = null
@@ -246,25 +257,36 @@ const dockHeight = ref(0)
 const sides = ref({ left: 0, right: 0 })
 /** Where the names of the double view go. */
 const labelsAt = ref(70)
+/** Where what is isolated says so, and how much it takes. */
+const asideAt = ref(70)
+const ASIDE = 52
 /** With little room between two panels, the movement buttons are a row under the body. */
 const moveRow = ref(false)
 /** What the model was last told, to not move it for nothing. */
 let given = ''
 let insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
 
+/** On a phone, with a sheet up, there is no room for the search too: the model needs it. */
+const tight = computed(
+  () => compact.value && raised.value !== null && view.value.isolated !== null && !practising.value,
+)
+
 function measure() {
   const box = root.value
   if (!box) return
-  const searching = !practising.value && !isClosed('search')
+  const searching = !practising.value && !isClosed('search') && !tight.value
   const names = double.value ? 32 : 0
+  const aside = view.value.isolated && !practising.value ? ASIDE : 0
   if (compact.value) {
     const open = raised.value === 'systems' ? left : raised.value === 'regions' ? right : bottom
     const bar = !practising.value && isClosed('dock') ? 44 : 100
     const covered =
       raised.value && open.value ? open.value.offsetHeight + 8 : bar + (named.value ? 58 : 0)
     // The button that brings the search back is a corner, but the names go under it.
-    const top = practising.value ? 16 : searching || names ? 72 : 16
-    labelsAt.value = 66
+    const clear = practising.value || tight.value ? 16 : searching || names || aside ? 72 : 16
+    asideAt.value = clear - 4
+    labelsAt.value = 66 + aside
+    const top = clear + aside
     const side = isAway('move') ? 2 : 8
     insets = {
       top: top + names,
@@ -294,7 +316,9 @@ function measure() {
   moveRow.value = narrow && l > 0 && r > 0
   const move = moveRow.value && !isClosed('move') ? 48 : 0
   dockHeight.value = edge === 'bottom' ? h + 36 : 40
-  const top = edge === 'top' ? area.value.top + h + 10 : searching ? 72 : 16
+  const clear = edge === 'top' ? area.value.top + h + 10 : searching ? 72 : 16
+  asideAt.value = clear - 2
+  const top = clear + aside
   labelsAt.value = top - 2
   insets = {
     top: top + names,
@@ -495,7 +519,8 @@ function globalKey(event: KeyboardEvent) {
     void openSearch()
   }
   if (event.key === 'Escape') {
-    if (selected.value) atlas.close()
+    if (trail.value.length) goUp()
+    else if (selected.value) closeCard()
     else sheet.value = null
   }
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
@@ -534,21 +559,111 @@ const announcement = computed(() => {
   return `Elegiste ${chosenName.value}${card}`
 })
 
-const tagText = computed(() => {
-  const sel = selected.value
-  if (sel?.point) return sel.point.name
-  return sel?.unit.parts.find((p) => p.entry === sel.part)?.name ?? sel?.unit.name
-})
 const known = (keys: string[]) => keys.map(atlas.unit).filter((u): u is Unit => u !== undefined)
 const saved = computed(() =>
   status.value === 'ready' && !locks.value.saved ? known(notebook.value.saved) : [],
 )
 const siblings = computed(() => (selected.value ? atlas.sameNerve(selected.value.unit) : []))
 const points = computed(() => (selected.value ? atlas.pointsOf(selected.value.unit) : []))
+/** The parts next to this one, without those that are closed. */
+const beside = computed(() =>
+  atlas.beside.value.filter(({ key }) => {
+    const target = selected.value?.part ? undefined : atlas.target(key)
+    return !target || !targetLock(target)
+  }),
+)
 const attached = computed(() => known(selected.value?.unit.attached ?? []))
 
 const openUnit = (unit: { key: string }) => void openKey(unit.key, selected.value?.side || null)
 
+/* ---------- from a card to another, and back ---------- */
+
+/** How each card was left: how far down, and which of its lists were open. */
+let leftAt: Array<{ top: number; open: boolean[] }> = []
+const lists = () => [...(right.value?.querySelectorAll('details') ?? [])]
+const noteCard = () => ({ top: right.value?.scrollTop ?? 0, open: lists().map((d) => d.open) })
+
+const focusOn = (find: () => HTMLElement | null | undefined) =>
+  void nextTick(() => find()?.focus({ preventScroll: true }))
+const backButton = () => right.value?.querySelector<HTMLElement>('.way__back')
+
+/** From the card, to one of its parts or to something related to it. */
+async function goInto(unit: { key: string }) {
+  const sel = selected.value
+  if (!sel) return
+  const note = noteCard()
+  const level = trail.value.length
+  const part =
+    sel.whole?.units.some((u) => u.key === unit.key) || points.value.some((p) => p.key === unit.key)
+  if (await openKey(unit.key, sel.side || null, part ? 'part' : 'related')) {
+    leftAt = [...leftAt.slice(0, level), note]
+    focusOn(backButton)
+  }
+}
+function goBeside({ key }: { key: string }) {
+  const sel = selected.value
+  if (sel?.part) return atlas.choosePart(key)
+  void openKey(key, sel?.side || null, 'beside')
+}
+function choosePortion(part: string | null) {
+  const from = trail.value.at(-1)
+  if (part === null && from?.part && from.selection.unit === selected.value?.unit) return goUp()
+  if (part !== null && !selected.value?.part) leftAt[trail.value.length] = noteCard()
+  atlas.choosePart(part)
+}
+
+/** Back in the history of the browser, so that its button and this one never disagree. */
+function goUp(level = trail.value.length - 1) {
+  const steps = trail.value.length - level
+  if (noted() === depth()) window.history.go(-steps)
+  else returnTo(level)
+}
+let returning = false
+function returnTo(level: number) {
+  const key = selected.value?.point?.key ?? selected.value?.unit.key
+  const note = leftAt[level]
+  returning = true
+  void atlas.goBack(level)
+  void nextTick(() => {
+    const now = lists()
+    note?.open.forEach((open, i) => {
+      const list = now[i]
+      if (list) list.open = open
+    })
+    if (right.value) right.value.scrollTop = note?.top ?? 0
+    right.value?.querySelector<HTMLElement>(`[data-key="${key}"]`)?.focus({ preventScroll: true })
+  })
+}
+/** Out of everything. The steps in the history go too, so that going back doesn't open them. */
+function closeCard() {
+  const steps = noted()
+  atlas.close()
+  if (steps > 0) {
+    unwinding = true
+    window.history.go(-steps)
+  }
+}
+let unwinding = false
+
+/** How many cards deep they are, and what the history says of it. */
+const depth = () => (selected.value ? trail.value.length + 1 : 0)
+const noted = (): number => window.history.state?.atlas ?? 0
+
+function popped() {
+  if (unwinding) {
+    unwinding = false
+    return writeAddress()
+  }
+  if (practising.value || !selected.value) return
+  const wanted = noted()
+  if (wanted >= depth()) return
+  if (wanted) returnTo(wanted - 1)
+  else atlas.close()
+}
+
+const asideMuscles = computed(
+  () => view.value.isolated?.some((id) => atlas.systemOf(id) === 'm') ?? false,
+)
 function chooseTool(next: Tool | null) {
   atlas.setTool(next)
 }
@@ -569,18 +684,31 @@ watch(
   },
 )
 
-/** The address follows the card, without filling the history with every tap. */
+/**
+ * The address follows the card. Only going deeper adds to the history, so that the back button
+ * of the browser or the phone goes up one step instead of leaving the page.
+ */
 function writeAddress() {
+  if (unwinding) return
   const sel = selected.value
   const { pathname, search } = window.location
   const hash = sel ? toHash(sel.point?.key ?? sel.unit.key, sel.side) : ''
   const query = chosenSex.value ? withSexParam(search, view.value.sex) : search
-  if (window.location.hash !== hash || search !== query) {
-    window.history.replaceState(window.history.state, '', `${pathname}${query}${hash}`)
-  }
+  const [now, before] = [depth(), noted()]
+  if (window.location.hash === hash && search === query && now === before) return
+  const address = `${pathname}${query}${hash}`
+  const state = { ...window.history.state, atlas: now }
+  if (now > before) {
+    // The router counts its own steps, and tells back from forward by them.
+    const position = (state.position ?? 0) + 1
+    window.history.pushState({ ...state, position, back: window.location.pathname }, '', address)
+  } else window.history.replaceState(state, '', address)
 }
 async function readAddress() {
-  if (practising.value) return
+  if (practising.value || unwinding) return
+  const sel = selected.value
+  // The history already took them there.
+  if (sel && window.location.hash === toHash(sel.point?.key ?? sel.unit.key, sel.side)) return
   const wanted = fromHash(window.location.hash)
   const sex = readSex(window.location.search, () => window.localStorage)
   if (sex !== view.value.sex && !(sex === 'f' && locks.value.female)) await atlas.setSex(sex)
@@ -591,14 +719,17 @@ async function readAddress() {
 // The card takes the regions' place. On a phone that means opening the sheet.
 watch(selected, async (now, before) => {
   writeAddress()
-  const other = now?.unit !== before?.unit || now?.point !== before?.point
-  if (other && right.value) right.value.scrollTop = 0
+  const back = returning
+  returning = false
+  const other =
+    now?.unit !== before?.unit || now?.point !== before?.point || now?.part !== before?.part
+  if (other && !back && right.value) right.value.scrollTop = 0
   if (!compact.value) return
   if (now) {
     sheet.value = isClosed('panel') ? null : 'regions'
     await nextTick()
     layout()
-    if (other || now.side !== before?.side) atlas.flyToSelected()
+    if (!back && (other || now.side !== before?.side)) atlas.flyToSelected()
   } else if (before && sheet.value === 'regions' && tab.value === 'regions') {
     sheet.value = null
   }
@@ -607,7 +738,10 @@ watch(insertions, async (state) => {
   await nextTick()
   if (state === 'on') layout()
 })
-watch([sheet, named, double, () => view.value.sex], () => void settle())
+watch(
+  [sheet, named, double, () => view.value.sex, () => view.value.isolated !== null],
+  () => void settle(),
+)
 
 function load() {
   if (canvas.value) void atlas.start(canvas.value)
@@ -655,6 +789,9 @@ onMounted(() => {
     if (compact.value && practising.value) resized()
   })
   if (right.value) questionObserver.observe(right.value)
+  // What the history says of a visit before this one means nothing now.
+  window.history.replaceState({ ...window.history.state, atlas: 0 }, '')
+  window.addEventListener('popstate', popped)
   window.addEventListener('hashchange', readAddress)
   load()
   onBeforeUnmount(() => compactQuery?.removeEventListener('change', update))
@@ -663,13 +800,14 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   panelObserver?.disconnect()
   questionObserver?.disconnect()
+  window.removeEventListener('popstate', popped)
   window.removeEventListener('hashchange', readAddress)
   window.removeEventListener('keydown', globalKey)
 })
 </script>
 
 <template>
-  <div ref="root" class="atlas" :class="{ 'atlas--practising': practising, 'atlas--named': named, 'atlas--nobar': compact && isClosed('dock') }" :data-status="status" :data-height="lookHeight" :style="{ '--dock': `${dockHeight}px`, '--left': `${sides.left}px`, '--right': `${sides.right}px`, '--labels': `${labelsAt}px` }">
+  <div ref="root" class="atlas" :class="{ 'atlas--practising': practising, 'atlas--named': named, 'atlas--nobar': compact && isClosed('dock') }" :data-status="status" :data-height="lookHeight" :style="{ '--dock': `${dockHeight}px`, '--left': `${sides.left}px`, '--right': `${sides.right}px`, '--labels': `${labelsAt}px`, '--aside': `${asideAt}px` }">
     <canvas
       ref="canvas"
       :key="canvasKey"
@@ -701,7 +839,7 @@ onBeforeUnmount(() => {
       </template>
     </svg>
     <div ref="tag" class="atlas__tag" aria-hidden="true">
-      {{ tagText }}
+      {{ chosenName }}
       <small v-if="tagNote">{{ tagNote }}</small>
     </div>
     <div
@@ -722,6 +860,11 @@ onBeforeUnmount(() => {
         >{{ l.text }}</span
       >
     </template>
+
+    <div v-if="view.isolated && !practising && status === 'ready'" class="aside" role="group" aria-label="Aislamiento">
+      <span>Aislado: <b>{{ view.aside.name }}</b></span>
+      <button type="button" @click="atlas.wholeBody">Ver todo el cuerpo</button>
+    </div>
 
     <LockNotice
       v-if="closed && !practising"
@@ -756,7 +899,7 @@ onBeforeUnmount(() => {
     </div>
 
     <SearchBox
-      v-show="!practising && !isClosed('search')"
+      v-show="!practising && !tight && !isClosed('search')"
       class="atlas__search"
       :find="atlas.find"
       :ready="status === 'ready'"
@@ -767,7 +910,7 @@ onBeforeUnmount(() => {
       @hide="toggle('search')"
       @choose="openUnit"
     />
-    <div v-if="!practising" class="chips">
+    <div v-if="!practising && !tight" class="chips">
       <button v-if="!compact && isClosed('systems')" type="button" class="chip" data-part="systems" aria-expanded="false" @click="toggle('systems')">Sistemas</button>
       <button v-if="isClosed('search')" type="button" class="chip" data-part="search" aria-expanded="false" @click="openSearch">Buscar</button>
     </div>
@@ -775,9 +918,12 @@ onBeforeUnmount(() => {
       <span>{{ panelName }}</span><small v-if="selected">Ver ficha</small>
     </button>
     <div v-if="named && selected" class="named">
+      <button v-if="trail.length" type="button" class="named__back" :aria-label="`Volver a ${upName}`" @click="goUp()">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+      </button>
       <b>{{ chosenName }}</b>
       <button type="button" @click="showCard">Ver ficha</button>
-      <button type="button" @click="atlas.close">Soltar</button>
+      <button type="button" @click="closeCard">Soltar</button>
     </div>
 
     <aside
@@ -820,7 +966,10 @@ onBeforeUnmount(() => {
       <StructureCard
         v-if="selected"
         :selection="selected"
-        :isolated="view.isolated !== null"
+        :key="selected.point?.key ?? selected.unit.key"
+        :trail="trail"
+        :beside="beside"
+        :isolated="atlas.alone.value"
         :look="atlas.looks.value"
         :cut-away="cutAway"
         :insertions="insertions"
@@ -835,10 +984,12 @@ onBeforeUnmount(() => {
         @ghost="atlas.ghostSelected"
         @hide="atlas.hideSelected"
         @show="atlas.showSelected"
-        @close="atlas.close"
+        @close="closeCard"
+        @back="goUp"
+        @beside="goBeside"
         @insertions="atlas.toggleInsertions"
-        @part="atlas.choosePart"
-        @choose="openUnit"
+        @part="choosePortion"
+        @choose="goInto"
         @note="setNote(selected.unit.key, $event)"
         @save="toggleSaved(selected.unit.key)"
       />
@@ -877,7 +1028,9 @@ onBeforeUnmount(() => {
           :tool="tool"
           :cut="cut"
           :spread="spread"
-          :palette="view.palette"
+          :palette="paletteOf(view)"
+          :parts="view.isolated ? atlas.partLegend.value : null"
+          :muscles="asideMuscles"
           :nerves="nerves"
           @cut="atlas.setCut"
           @spread="atlas.setSpread"
@@ -886,7 +1039,9 @@ onBeforeUnmount(() => {
         />
         <ViewTools
           :tool="tool"
-          :see-through="view.seeThrough"
+          :see-through="seesThrough(view)"
+          :idle="atlas.idle.value"
+          @why="toast.push($event)"
           :upright="!compact && isUpright(barPlace.edge)"
           :locks="locks"
           @locked="tellFeature"
@@ -1015,6 +1170,40 @@ onBeforeUnmount(() => {
   left: 50%;
   width: min(420px, calc(100% - 24px));
   transform: translateX(-50%);
+}
+
+.aside {
+  position: absolute;
+  z-index: 5;
+  top: var(--aside);
+  left: calc(var(--left) + (100% - var(--left) - var(--right)) / 2);
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  width: max-content;
+  max-width: min(520px, calc(100% - var(--left) - var(--right) - 24px));
+  padding: 0 4px 0 14px;
+  border: 1px solid var(--rojo);
+  border-radius: 14px;
+  background: var(--rosa-t);
+  box-shadow: var(--shadow);
+  font-size: 14px;
+  line-height: 1.2;
+  transform: translateX(-50%);
+}
+
+.aside span {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.aside button {
+  flex: none;
+  min-height: 44px;
+  padding: 0 10px;
+  color: var(--rojo-osc);
+  font-weight: 700;
+  text-decoration: underline;
 }
 
 .nopractice {
@@ -1742,6 +1931,25 @@ onBeforeUnmount(() => {
     flex: 1;
     min-width: 0;
     overflow-wrap: break-word;
+  }
+
+  .named .named__back {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 44px;
+    margin-left: -10px;
+    padding: 0;
+  }
+
+  .named__back svg {
+    width: 22px;
+    height: 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .named button {

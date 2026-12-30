@@ -3,7 +3,7 @@ import type { Facing, Tool } from '~/composables/useAtlas'
 import type { FeatureKey, Lock } from '~/utils/anatomia/parts'
 import LockIcon from './LockIcon.vue'
 
-defineProps<{
+const props = defineProps<{
   facing: Facing | null
   canUndo: boolean
   tool: Tool | null
@@ -12,14 +12,17 @@ defineProps<{
   upright?: boolean
   /** What isn't open. Pressing it says how to open it. */
   locks: Partial<Record<FeatureKey, Lock>>
+  /** Tools with nothing to do now, and why. Pressing one says it. */
+  idle: Partial<Record<Tool, string>>
 }>()
-defineEmits<{
+const emit = defineEmits<{
   look: [from: Facing]
   undo: []
   reset: []
   tool: [tool: Tool | null]
   seeThrough: []
   locked: [key: FeatureKey]
+  why: [reason: string]
 }>()
 
 const TOOLS: Array<{ key: Tool; label: string }> = [
@@ -27,6 +30,13 @@ const TOOLS: Array<{ key: Tool; label: string }> = [
   { key: 'spread', label: 'Separar' },
   { key: 'colors', label: 'Colores' },
 ]
+
+function press(key: Tool) {
+  const why = props.idle[key]
+  if (props.locks[key]) emit('locked', key)
+  else if (why) emit('why', why)
+  else emit('tool', props.tool === key ? null : key)
+}
 
 const VIEWS: Array<{ key: Facing; label: string }> = [
   { key: 'double', label: 'Doble' },
@@ -59,7 +69,9 @@ const VIEWS: Array<{ key: Facing; label: string }> = [
         :key="t.key"
         type="button"
         :aria-pressed="locks[t.key] ? undefined : tool === t.key"
-        @click="locks[t.key] ? $emit('locked', t.key) : $emit('tool', tool === t.key ? null : t.key)"
+        :aria-disabled="!locks[t.key] && idle[t.key] ? true : undefined"
+        :title="locks[t.key] ? undefined : idle[t.key]"
+        @click="press(t.key)"
       >
         {{ t.label }}<LockIcon v-if="locks[t.key]" /><span v-if="locks[t.key]" class="sr">, con candado</span>
       </button>
@@ -113,7 +125,13 @@ const VIEWS: Array<{ key: Facing; label: string }> = [
   clip-path: inset(50%);
 }
 
-.group button:hover:not(:disabled) {
+.group button[aria-disabled='true'] {
+  color: var(--gris-ink);
+  font-weight: 500;
+  text-decoration: line-through;
+}
+
+.group button:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--rosa-t);
   color: var(--rojo-osc);
 }

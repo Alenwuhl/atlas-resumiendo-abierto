@@ -175,6 +175,16 @@ export interface Spot {
   normal: Vec3
 }
 
+/** A place to look from. */
+export interface Pose {
+  target: Vector3
+  /** From the target to the camera. */
+  offset: Vector3
+  framed: { height: number; width: number }
+  /** How far, against what fits: there may be more or less room by the time they are back. */
+  far: number
+}
+
 export class AnatomyEngine {
   /** Called after every frame, for overlays that follow the model. */
   onDraw: () => void = () => {}
@@ -200,6 +210,10 @@ export class AnatomyEngine {
   private readonly systems = new Map<string, Loaded>()
   private readonly colors = new Map<number, string>()
   private readonly bounds = new Map<number, Bounds>()
+  /** Where each piece goes when the body is spread apart. */
+  private readonly homes = new Map<number, Vec3>()
+  /** Where they go instead, while only some of them are looked at. */
+  private arranged: ((id: number) => Vec3) | null = null
   private readonly pickTarget = new WebGLRenderTarget(1, 1)
   private readonly anchorTarget = new WebGLRenderTarget(1, 1)
   private readonly probeTarget = new WebGLRenderTarget(PROBE_SIZE, PROBE_SIZE)
@@ -390,15 +404,51 @@ export class AnatomyEngine {
       const box = boundsOf(positions, ...entry.vertices)
       this.bounds.set(base + i, box)
       const [dx, dy, dz] = spread?.(entry, box) ?? [0, 0, 0]
-      this.state.set([dx, dy, dz, 0], this.texel(base + i, 3))
+      this.homes.set(base + i, [dx, dy, dz])
+      this.settlePiece(base + i)
       if (entry.side !== 'pair') return
       const twin = base + entries.length + i
       this.bounds.set(twin, {
         min: [-box.max[0], box.min[1], box.min[2]],
         max: [-box.min[0], box.max[1], box.max[2]],
       })
-      this.state.set([-dx, dy, dz, 0], this.texel(twin, 3))
+      this.homes.set(twin, [-dx, dy, dz])
+      this.settlePiece(twin)
     })
+  }
+
+  private settlePiece(id: number) {
+    const to = this.arranged?.(id) ?? this.homes.get(id) ?? [0, 0, 0]
+    this.state.set([...to, 0], this.texel(id, 3))
+  }
+
+  /** Spread the pieces apart some other way, or back to the usual one with null. */
+  arrange(to: ((id: number) => Vec3) | null) {
+    this.arranged = to
+    for (const id of this.homes.keys()) this.settlePiece(id)
+    this.revision++
+    this.stateTexture.needsUpdate = true
+    this.invalidate()
+  }
+
+  /** The box of each piece in its place, whatever they are spread. */
+  boundsOf(id: number): Bounds | undefined {
+    return this.bounds.get(id)
+  }
+
+  /** The box around some pieces, all in their place. */
+  boxAround(ids: number[]): Bounds | null {
+    const boxes = ids.map((id) => this.bounds.get(id)).filter((b): b is Bounds => b !== undefined)
+    const [first] = boxes
+    if (!first) return null
+    const min: Vec3 = [...first.min]
+    const max: Vec3 = [...first.max]
+    for (const box of boxes)
+      for (const i of [0, 1, 2] as const) {
+        min[i] = Math.min(min[i], box.min[i])
+        max[i] = Math.max(max[i], box.max[i])
+      }
+    return { min, max }
   }
 
   /**
@@ -684,8 +734,11 @@ export class AnatomyEngine {
       const alone = this.visiblePixels(wanted, center, radius, dir, true)
       share = alone ? (seen[best] ?? 0) / alone : 1
     }
-    const extent = Math.max(0.1, size.y, Math.hypot(size.x, size.z))
-    this.framed = { height: extent * 1.4 + 0.09, width: extent + 0.08 }
+    const extent = Math.max(this.arranged ? 0.05 : 0.1, size.y, Math.hypot(size.x, size.z))
+    // Alone on the sheet it needs no room to know what is around it.
+    this.framed = this.arranged
+      ? { height: extent * 1.15 + 0.02, width: extent * 1.05 + 0.02 }
+      : { height: extent * 1.4 + 0.09, width: extent + 0.08 }
     this.fly(center, dir, this.distanceFor(this.framed.height, this.framed.width))
     return share
   }
@@ -833,6 +886,24 @@ export class AnatomyEngine {
 
   get flying() {
     return this.flight !== null
+  }
+
+  /** Where the reader is, or is going to, to come back to it with `goBack`. */
+  pose(): Pose {
+    const { flight, camera, controls, framed } = this
+    const offset = flight
+      ? new Vector3().setFromSpherical(flight.to)
+      : camera.position.clone().sub(controls.target)
+    return {
+      target: (flight?.toTarget ?? controls.target).clone(),
+      offset,
+      framed: { ...framed },
+      far: offset.length() / this.distanceFor(framed.height, framed.width),
+    }
+  }
+  goBack({ target, offset, framed, far }: Pose) {
+    this.framed = { ...framed }
+    this.fly(target, offset, far * this.distanceFor(framed.height, framed.width))
   }
 
   zoom(factor: number) {

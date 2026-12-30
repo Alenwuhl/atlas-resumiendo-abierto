@@ -6,7 +6,7 @@ defineEmits<{ choose: [unit: Named] }>()
 
 <template>
   <div class="chips">
-    <button v-for="u in units" :key="u.key" type="button" @click="$emit('choose', u)">
+    <button v-for="u in units" :key="u.key" type="button" :data-key="u.key" @click="$emit('choose', u)">
       {{ u.name }}
     </button>
   </div>

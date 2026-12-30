@@ -10,6 +10,10 @@ const props = defineProps<{
   spread: number
   palette: Palette
   nerves: Map<string, string>
+  /** The parts of what is isolated, each with its colour. Null with the whole body. */
+  parts: Array<{ name: string; color: string }> | null
+  /** There are muscles among them. */
+  muscles: boolean
 }>()
 defineEmits<{
   cut: [next: Partial<Cut>]
@@ -18,13 +22,14 @@ defineEmits<{
   close: []
 }>()
 
-const TITLES: Record<Tool, string> = {
+const TITLES = computed<Record<Tool, string>>(() => ({
   cut: 'Corte',
-  spread: 'Separar las piezas',
-  colors: 'Color de los músculos',
-}
+  spread: props.parts ? 'Separar sus partes' : 'Separar las piezas',
+  colors: props.parts ? 'Color de sus partes' : 'Color de los músculos',
+}))
 const AXES = Object.entries(CUTS).map(([key, c]) => ({ key: key as CutAxis, name: c.name }))
 const PALETTES: Array<{ key: Palette; name: string; hint: string }> = [
+  { key: 'parts', name: 'Por parte', hint: 'Un color para cada parte, solo para distinguirlas.' },
   { key: 'natural', name: 'Natural', hint: 'Tonos de tejido, con los tendones aparte.' },
   {
     key: 'function',
@@ -33,9 +38,17 @@ const PALETTES: Array<{ key: Palette; name: string; hint: string }> = [
   },
   { key: 'nerve', name: 'Nervio', hint: 'Nervio de cada músculo, según su ficha. Acá las fichas no vienen.' },
 ]
+const palettes = computed(() =>
+  PALETTES.filter(({ key }) =>
+    key === 'parts'
+      ? (props.parts?.length ?? 0) > 1
+      : key === 'natural' || !props.parts || props.muscles,
+  ),
+)
 const hint = computed(() => PALETTES.find((p) => p.key === props.palette)?.hint)
 const legend = computed(() => {
   if (props.palette === 'natural') return []
+  if (props.palette === 'parts') return props.parts ?? []
   const known =
     props.palette === 'function'
       ? Object.values(FUNCTION_COLORS)
@@ -93,12 +106,12 @@ const value = (event: Event) => Number((event.target as HTMLInputElement).value)
         :style="{ '--fill': `${spread}%` }"
         @input="$emit('spread', value($event))"
       >
-      <p>Cada estructura se aleja para ver qué hay detrás.</p>
+      <p>{{ parts ? 'Cada parte se aleja del centro, para verlas una por una.' : 'Cada estructura se aleja para ver qué hay detrás.' }}</p>
     </template>
     <template v-else>
       <div class="seg" role="group" aria-label="Color según">
         <button
-          v-for="p in PALETTES"
+          v-for="p in palettes"
           :key="p.key"
           type="button"
           :aria-pressed="palette === p.key"

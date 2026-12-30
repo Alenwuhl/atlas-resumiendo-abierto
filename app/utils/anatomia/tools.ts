@@ -4,7 +4,8 @@ import type { Bounds, SystemKey, Vec3 } from './types'
 
 /* ---------- colours of the muscles ---------- */
 
-export type Palette = 'natural' | 'function' | 'nerve'
+/** `parts` tells apart the parts of what is isolated. */
+export type Palette = 'natural' | 'function' | 'nerve' | 'parts'
 export const NO_DATA = '#cfc4b6'
 
 /** The model gives each muscle one main function. */
@@ -31,9 +32,11 @@ function hsl(h: number, s: number, l: number): string {
   return `#${channel(0)}${channel(8)}${channel(4)}`
 }
 
-/** One colour per nerve, never repeated: twelve hues in as many tones as it takes. */
-export function nerveColors(study: StudyData): Map<string, string> {
-  const nerves = [...new Set(study.groups.flatMap((g) => g.card?.nerve || []))]
+export const nerveColors = (study: StudyData): Map<string, string> =>
+  distinctColors([...new Set(study.groups.flatMap((g) => g.card?.nerve || []))])
+
+/** One colour each: twelve hues in as many tones as it takes. */
+export function distinctColors(keys: string[]): Map<string, string> {
   const tones: Array<[number, number]> = [
     [0.58, 0.47],
     [0.45, 0.68],
@@ -41,10 +44,10 @@ export function nerveColors(study: StudyData): Map<string, string> {
     [0.35, 0.5],
   ]
   return new Map(
-    nerves.map((nerve, i) => {
+    keys.map((key, i) => {
       const [s, l] = tones[Math.floor(i / 12) % tones.length] ?? [0.6, 0.5]
       // Steps of five twelfths keep neighbours in the list far apart in hue.
-      return [nerve, hsl((((i * 5) % 12) * 30 + Math.floor(i / 12) * 10) % 360, s, l)]
+      return [key, hsl((((i * 5) % 12) * 30 + Math.floor(i / 12) * 10) % 360, s, l)]
     }),
   )
 }
@@ -56,7 +59,7 @@ export function paletteColor(
   study: StudyData,
   nerves: Map<string, string>,
 ): string | null {
-  if (palette === 'natural' || unit.system !== 'm') return null
+  if (palette === 'natural' || palette === 'parts' || unit.system !== 'm') return null
   if (palette === 'function') {
     return FUNCTION_COLORS[study.functions[entry] ?? '']?.color ?? NO_DATA
   }
@@ -115,15 +118,42 @@ export const cutTurn = (axis: CutAxis, flipped: boolean) => {
 }
 
 /** `advance` goes from 0, where nothing is cut yet, to 100. */
-export function cutPlane(axis: CutAxis, advance: number, flipped = false): CutPlane {
-  const { normal, from, to } = CUTS[axis]
+export function cutPlane(
+  axis: CutAxis,
+  advance: number,
+  flipped = false,
+  /** What is cut, when it isn't the whole body: the plane goes from one end of it to the other. */
+  box: Bounds | null = null,
+): CutPlane {
+  const { normal } = CUTS[axis]
+  const { from, to } = box ? cutSpan(axis, box) : CUTS[axis]
   const share = Math.min(100, Math.max(0, advance)) / 100
   const at = from + (to - from) * share
   // The same plane seen from the other side: what was gone stays, and the other way round.
   return flipped ? { normal: [-normal[0], -normal[1], -normal[2]], at: -at } : { normal, at }
 }
 
+/** Just past both ends, so that at 0 all of it is there and at 100 nothing is. */
+function cutSpan(axis: CutAxis, { min, max }: Bounds) {
+  const i = CUTS[axis].normal.indexOf(1)
+  const [low = 0, high = 0] = [min[i], max[i]]
+  const spare = (high - low) * 0.01
+  return { from: high + spare, to: low - spare }
+}
+
 /* ---------- spread ---------- */
+
+/** The parts of one thing come apart from its own middle, never farther than about its size. */
+export function partsOffset({ min, max }: Bounds, all: Bounds): Vec3 {
+  const middle = (b: Bounds, i: 0 | 1 | 2) => (b.min[i] + b.max[i]) / 2
+  const axes = [0, 1, 2] as const
+  const size = Math.hypot(...axes.map((i) => all.max[i] - all.min[i]))
+  const away = axes.map((i) => (min[i] + max[i]) / 2 - middle(all, i))
+  const far = Math.hypot(...away)
+  if (far < 1e-6 || !size) return [0, 0, 0]
+  const reach = Math.min(far * 1.1 + size * 0.1, size * 0.7) / far
+  return away.map((d) => d * reach) as Vec3
+}
 
 /** How far each tissue moves out. Superficial ones go farther, bones stay closest. */
 const REACH: Record<SystemKey, number> = {

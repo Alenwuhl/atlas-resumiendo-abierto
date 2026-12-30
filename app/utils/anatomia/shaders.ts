@@ -137,6 +137,7 @@ void main() {
     float rim = pow(1. - nv, 2.2);
     // A veil is one they made transparent: it keeps its colour, and it has to be seen.
     alpha = mix((.045 + .42 * rim) * (1. - .4 * uBehind), .2 + .5 * rim, vVeil);
+    if (vVeil > .5 && highlight > .32) alpha = .5 + .45 * rim;
     c = mix(c, vec3(.62, .42, .40), .35 * (1. - vVeil));
   }
   gl_FragColor = vec4(pow(clamp(c, 0., 1.), vec3(1. / 2.2)), alpha);

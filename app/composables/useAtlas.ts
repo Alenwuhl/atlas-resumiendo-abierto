@@ -9,11 +9,12 @@ import {
   regionInfo,
   systemInfo,
 } from '~/utils/anatomia/catalog'
-import type { AnatomyEngine, Anchor, Insets, Showing, Spot } from '~/utils/anatomia/engine'
+import type { AnatomyEngine, Anchor, Insets, Pose, Showing, Spot } from '~/utils/anatomia/engine'
 import { MODEL_MANIFEST_URL, ORGANS_URL, STUDY_URL } from '~/utils/anatomia/model.generated'
 import { currentKey } from '~/utils/anatomia/moved'
 import {
   asUnit,
+  byName,
   closeUp,
   jointTurn,
   type Organs,
@@ -64,9 +65,11 @@ import {
   type CutAxis,
   cutPlane,
   cutTurn,
+  distinctColors,
   nerveColors,
   type Palette,
   paletteColor,
+  partsOffset,
   spreadOffset,
 } from '~/utils/anatomia/tools'
 import {
@@ -84,6 +87,7 @@ import {
 } from '~/utils/anatomia/types'
 import {
   type AtlasView,
+  depthOf,
   type Focus,
   GHOST,
   HIDDEN,
@@ -91,12 +95,15 @@ import {
   initialView,
   type Look,
   lookOf,
+  paletteOf,
   pieceState,
   revealing,
   SOLID,
+  seesThrough,
   showsIn,
   stateWithInsertions,
   VEIL,
+  withCleanAside,
   withDepth,
   withEverySystem,
   withGhost,
@@ -132,9 +139,33 @@ export interface Cut {
 }
 /** Tools that change how the body is drawn while they are open. One at a time. */
 export type Tool = 'cut' | 'spread' | 'colors'
+/** A place they went on from, to come back to it just as it was. */
+export interface Step {
+  selection: Selection
+  /** What they went on to is part of this one. If not, it is only related to it. */
+  part: boolean
+  view: AtlasView
+  double: boolean
+  returnToDouble: boolean
+  tool: Tool | null
+  cut: Cut
+  spread: number
+  cleared: boolean
+  bare: boolean
+  undoSteps: number
+  pose: Pose | null
+}
+/** How they got to a structure: by itself, or from the card of another one. */
+type Way = 'alone' | 'part' | 'related' | 'beside'
+/** What the chosen thing is called: the spot, the portion or the structure. */
+export const chosenTitle = ({ point, part, unit }: Selection) =>
+  point?.name ?? unit.parts.find((p) => p.entry === part)?.name ?? unit.name
+
 export type Facing = 'double' | 'anterior' | 'posterior' | 'lateral'
 
 const TURNS = { anterior: 0, posterior: 180, lateral: 90 } as const
+/** Mark of what the chosen part belongs to: enough for its veil to stand out from the body. */
+const REST = 0.35
 /** Below this share of itself showing, a piece counts as covered by others. */
 const COVERED = 0.4
 /** What a question needs to be fair: this many pixels of what it asks about, and this share of it. */
@@ -186,6 +217,8 @@ export function useAtlas({
   const view = shallowRef<AtlasView>(initialView())
   const selected = shallowRef<Selection | null>(null)
   const hovered = shallowRef<Selection | null>(null)
+  /** From the first one to the one before this. */
+  const trail = shallowRef<Step[]>([])
   /** The insertions of the selected muscle are on show, or on their way. */
   const insertions = ref<'off' | 'loading' | 'on'>('off')
   const tool = ref<Tool | null>(null)
@@ -225,6 +258,8 @@ export function useAtlas({
   let requests = new Map<SystemKey, Promise<void>>()
   let abort = new AbortController()
   const history = new History<AtlasView>()
+  /** Colours of the parts of what is isolated, by piece. */
+  let partColors = new Map<number, string>()
   let insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
   /** The selected piece is covered, so the rest turns see-through. */
   let cleared = false
@@ -300,6 +335,7 @@ export function useAtlas({
     if (!before) {
       setTool(null)
       deselect()
+      trail.value = []
       before = { view: view.value, double: double.value }
     }
     returnToDouble = false
@@ -418,7 +454,10 @@ export function useAtlas({
       cleared,
       bare,
       instead: insteadOf(sel),
+      ...(isPart() && { within: new Set(trail.value.at(-1)?.selection.ids) }),
     }
+  /** The chosen one is a part of the one they came from, and not a spot on it. */
+  const isPart = () => selected.value?.point === undefined && trail.value.at(-1)?.part === true
 
   function repaint() {
     if (!engine) return
@@ -435,6 +474,10 @@ export function useAtlas({
     const over = new Set(hovered.value?.ids)
     const attached = insertions.value === 'on' && sel ? sel : null
     const strength = sel ? highlightOf(sel) : 0
+    const isolated = attached ? null : v.isolated
+    const own = new Set(isolated)
+    const palette = paletteOf(v)
+    const inside = focus?.within !== undefined && !attached
     engine.paint(
       (id) => {
         const piece = pieces[id]
@@ -450,19 +493,43 @@ export function useAtlas({
         return {
           state:
             attached && focus ? stateWithInsertions(piece, focus) : pieceState(piece, v, focus),
-          highlight: focus?.ids.has(id) ? strength : over.has(id) ? 0.5 : 0,
+          highlight: highlightIn(id),
           color:
-            unit && study ? paletteColor(v.palette, unit, piece.entry, study, nerves.value) : null,
+            isolated && !own.has(id)
+              ? null
+              : palette === 'parts'
+                ? (partColors.get(id) ?? null)
+                : unit && study
+                  ? paletteColor(palette, unit, piece.entry, study, nerves.value)
+                  : null,
         }
       },
       {
-        focus: sel !== null && !v.isolated && !attached && lookOf(v, sel.ids) === 'solid',
+        focus: isolated
+          ? v.aside.around.length > 0
+          : sel !== null && !attached && lookOf(v, sel.ids) === 'solid',
         // The baked shadows assume the whole body around each piece.
         occlusion:
-          cleared || bare ? 0.25 : v.isolated || v.region || v.seeThrough || attached ? 0.55 : 1,
-        behind: bare,
+          (cleared || bare) && !isolated
+            ? 0.25
+            : v.isolated || v.region || v.seeThrough || attached
+              ? 0.55
+              : 1,
+        behind: isolated ? inside || v.aside.around.length > 0 : bare || inside,
       },
     )
+
+    /** Alone on the sheet there is nothing to tell it from: it keeps its colours. */
+    function highlightIn(id: number) {
+      const chosen = focus?.ids.has(id) ?? false
+      if (isolated && own.has(id)) {
+        if (over.has(id)) return 0.5
+        return chosen && inside && palette === 'natural' ? strength : 0.3
+      }
+      // The rest of what it is part of, over a body that is all transparent.
+      if (!chosen && inside && focus?.within?.has(id)) return REST
+      return chosen ? strength : over.has(id) ? 0.5 : 0
+    }
   }
   /** Several at once keep some of their own colour, to tell them apart. So does what has a spot. */
   const highlightOf = ({ point, whole }: Selection) =>
@@ -472,16 +539,103 @@ export function useAtlas({
     const before = view.value
     view.value = next
     const several = selected.value?.whole && organs?.wholes.get(selected.value.unit.key)
+    if (before.isolated !== next.isolated || before.sex !== next.sex) setAside()
     // The other body has its own pieces of it, or none.
     if (several && before.sex !== next.sex) selected.value = wholeSelection(several)
     const sel = selected.value
     const focus = focusOf(sel)
-    if (focus && !pieces.some((p) => p && focus.ids.has(p.id) && within(p, next, focus))) deselect()
+    if (focus && !pieces.some((p) => p && focus.ids.has(p.id) && within(p, next, focus))) {
+      deselect()
+      trail.value = []
+    }
     repaint()
   }
   /** It would show, had they not taken that one away: its card stays, to bring it back. */
   const within = (piece: Piece, v: AtlasView, focus: Focus) =>
     pieceState(piece, v.hidden.length ? { ...v, hidden: [] } : v, focus) !== HIDDEN
+
+  /* ---------- what is isolated ---------- */
+
+  /** What can be told apart in it: its structures or, when it is only one, its portions. */
+  const asideParts = computed(() => {
+    const { isolated } = view.value
+    if (!isolated) return []
+    const list = new Map<string, { name: string; ids: number[]; system: SystemKey }>()
+    const own = isolated.flatMap((id) => pieces[id] ?? [])
+    const several = new Set(own.map((p) => units?.ofPiece(p.id)?.key)).size > 1
+    for (const piece of own) {
+      const unit = units?.ofPiece(piece.id)
+      if (!unit) continue
+      const key = several ? unit.key : piece.entry
+      const part = list.get(key) ?? {
+        name: several ? unit.name : piece.name,
+        ids: [],
+        system: unit.system,
+      }
+      part.ids.push(piece.id)
+      list.set(key, part)
+    }
+    return byName([...list.values()])
+  })
+  const partLegend = computed(() => {
+    const colors = distinctColors(asideParts.value.map((_, i) => String(i)))
+    return asideParts.value.map(({ name, ids }, i) => ({
+      name,
+      ids,
+      color: colors.get(String(i)) ?? '',
+    }))
+  })
+  /** Why a tool has nothing to do with what is isolated. */
+  const idle = computed<Partial<Record<Tool, string>>>(() => {
+    const { isolated, aside } = view.value
+    if (!isolated || asideParts.value.length > 1) return {}
+    const why = `${aside.name} es una sola pieza en el modelo`
+    return {
+      spread: `${why}: no hay partes para separar.`,
+      ...(asideParts.value[0]?.system !== 'm' && {
+        colors: `${why}: no hay partes para distinguir.`,
+      }),
+    }
+  })
+
+  /** The tools work on what is isolated, from its own middle and as far as it goes. */
+  function setAside() {
+    const { isolated, aside } = view.value
+    partColors = new Map(partLegend.value.flatMap((p) => p.ids.map((id) => [id, p.color] as const)))
+    if (tool.value && idle.value[tool.value]) setTool(null)
+    applyCut()
+    if (!engine) return
+    if (!isolated) return engine.arrange(null)
+    const own = new Set(isolated)
+    // Of a joint only one side is framed, and each comes apart on its own.
+    const oneSided = aside.near.length < isolated.length
+    const all = engine.boxAround(aside.near)
+    const mirror = (b: Bounds): Bounds => ({
+      min: [-b.max[0], b.min[1], b.min[2]],
+      max: [-b.min[0], b.max[1], b.max[2]],
+    })
+    engine.arrange((id) => {
+      const box = own.has(id) && engine?.boundsOf(id)
+      if (!box || !all) return [0, 0, 0]
+      return partsOffset(box, oneSided && pieces[id]?.side === 'l' ? mirror(all) : all)
+    })
+  }
+
+  /** What to frame of it: the part they are looking at, or all of it. */
+  const asideIds = () => (selected.value ? focusIds() : view.value.aside.near)
+  function flyToAside(degrees: number | undefined = turn.value) {
+    const { turn: at, rise } = tool.value === 'cut' ? cutView() : { turn: degrees, rise: undefined }
+    engine?.flyToPieces(asideIds(), at, rise)
+  }
+
+  /** Out of the isolation, with the same card open. */
+  function wholeBody() {
+    if (!view.value.isolated) return
+    if (tool.value === 'spread' || tool.value === 'colors') setTool(null)
+    change(withIsolated(view.value, null))
+    if (selected.value) flyToSelected()
+    else frame()
+  }
 
   function change(next: AtlasView) {
     history.push(view.value)
@@ -778,7 +932,8 @@ export function useAtlas({
     const { isolated } = view.value
     const stays = isolated?.every((id) => !pieces[id]?.sex) ? isolated : null
     const skin = selected.value?.unit.system === 'p' ? selected.value : null
-    change({ ...withSex(view.value, sex), isolated: stays })
+    const { aside } = view.value
+    change({ ...withSex(view.value, sex), isolated: stays, aside })
     const twin = skin && units?.byKey.get(skinTwin(skin.unit.key, sex))
     if (twin) select(selection(twin, skin.side))
     refreshThumbnails()
@@ -874,6 +1029,7 @@ export function useAtlas({
     loaded.clear()
     loading.clear()
     selected.value = null
+    trail.value = []
     hovered.value = null
     insertions.value = 'off'
     insertionsRequest = null
@@ -911,6 +1067,7 @@ export function useAtlas({
   /** Fit the region on screen, or the whole body. A cut chooses its own angle. */
   function frame({ degrees, instant = false }: { degrees?: number; instant?: boolean } = {}) {
     moved = false
+    if (view.value.isolated && !scene.value) return flyToAside(degrees)
     const plane = tool.value === 'cut' && degrees === undefined ? cutView() : null
     // Spread apart, the body takes more room. Seen from above, it looks shorter.
     const apart = tool.value === 'spread' ? 1 + (spread.value / 100) * 0.3 : 1
@@ -932,7 +1089,7 @@ export function useAtlas({
     returnToDouble = false
     setDouble(from === 'double')
     if (from === 'double') {
-      frame()
+      frame({ degrees: view.value.isolated ? 0 : undefined })
     } else if (selected.value) {
       engine?.flyToPieces(focusIds(), TURNS[from])
     } else {
@@ -1027,10 +1184,11 @@ export function useAtlas({
 
   /** A tap goes through what is transparent, unless there is nothing behind. */
   function pickSheer(x: number, y: number): number | null {
+    const focus = focusOf(selected.value)
     const veils = new Set(
       pieces
         .filter((p) => {
-          const state = p && pieceState(p, view.value)
+          const state = p && pieceState(p, view.value, focus)
           return state === VEIL || (p?.sheer && state === GHOST)
         })
         .map((p) => p.id),
@@ -1042,14 +1200,30 @@ export function useAtlas({
     return id
   }
 
-  /** A tap or click on the model. On empty space it closes the card. */
+  /**
+   * A tap or click on the model. On empty space it closes the card, unless something is
+   * isolated: then nearly all of it is empty, and they would lose it by accident.
+   */
   function tap(x: number, y: number, travel: boolean) {
     if (scene.value) return tapScene(engine?.pick(x, y) ?? null)
     const id = engine?.pick(x, y) ?? pickSheer(x, y)
-    if (id === null) return close()
-    const piece = pieces[id]
+    if (id === null) return view.value.isolated ? undefined : close()
+    touch(pieces[id], travel)
+  }
+
+  /** Something on the model, which may be a part of what they are looking at. */
+  function touch(piece: Piece | undefined, travel = false) {
     const next = piece && selectionOf(piece)
-    if (next) select(next, { travel })
+    if (!piece || !next) return
+    const now = selected.value
+    const parent = trail.value.at(-1)
+    const has = (sel: Selection | undefined) =>
+      sel?.whole?.units.some((u) => u.key === next.unit.key) ?? false
+    if (now?.part && now.unit === next.unit) {
+      return select(selection(next.unit, next.side, piece.entry), { travel, way: 'beside' })
+    }
+    if (now && has(now)) return select(next, { travel, way: 'part' })
+    select(next, { travel, way: parent?.part && has(parent.selection) ? 'beside' : 'alone' })
   }
 
   function tapScene(id: number | null) {
@@ -1058,7 +1232,67 @@ export function useAtlas({
     if (next) onSceneTap(next)
   }
 
-  function select(next: Selection, { travel = false } = {}) {
+  function stepFrom(sel: Selection, part: boolean): Step {
+    return {
+      selection: sel,
+      part,
+      view: view.value,
+      double: double.value,
+      returnToDouble,
+      tool: tool.value,
+      cut: cut.value,
+      spread: spread.value,
+      cleared,
+      bare,
+      undoSteps: history.size,
+      pose: engine?.pose() ?? null,
+    }
+  }
+
+  /** Back to where they went on from, with everything as it was there. */
+  async function goBack(level = trail.value.length - 1) {
+    const step = trail.value[level]
+    if (!step) return
+    trail.value = trail.value.slice(0, level)
+    history.cut(step.undoSteps)
+    undoSteps.value = history.size
+    insertions.value = 'off'
+    hovered.value = null
+    if (step.view.sex !== view.value.sex) {
+      const { point, unit, side } = step.selection
+      await open(point?.key ?? unit.key, side, 'beside')
+      return
+    }
+    selected.value = step.selection
+    tool.value = step.tool
+    cut.value = step.cut
+    spread.value = step.spread
+    show(step.view)
+    setAside()
+    engine?.setSpread(step.tool === 'spread' ? step.spread / 100 : 0, { glide: true })
+    cleared = step.cleared
+    bare = step.bare
+    returnToDouble = step.returnToDouble
+    setDouble(step.double)
+    repaint()
+    if (step.pose) engine?.goBack(step.pose)
+  }
+
+  /** Taking a part to be a part keeps its way back. Anything else starts again. */
+  function follow(way: Way, from: Step | null) {
+    if (way === 'beside') return
+    trail.value = from && way !== 'alone' ? [...trail.value, from] : []
+  }
+
+  function select(
+    next: Selection,
+    {
+      travel = false,
+      way = 'alone',
+      from = null,
+    }: { travel?: boolean; way?: Way; from?: Step | null } = {},
+  ) {
+    follow(way, from ?? (selected.value && stepFrom(selected.value, way === 'part')))
     cleared = false
     bare = next.ids.every((id) => pieces[id]?.extra)
     insertions.value = 'off'
@@ -1077,7 +1311,9 @@ export function useAtlas({
   function flyToSelected() {
     const turn = selected.value?.whole && jointTurn(selected.value.unit.key)
     const inside =
-      turn !== undefined || (selected.value?.ids.every((id) => pieces[id]?.extra) ?? false)
+      turn !== undefined ||
+      isPart() ||
+      (selected.value?.ids.every((id) => pieces[id]?.extra) ?? false)
     if (cleared || bare !== inside) {
       cleared = false
       bare = inside
@@ -1117,16 +1353,19 @@ export function useAtlas({
       return tapScene(engine?.pickNearCenter(candidate) ?? null)
     }
     const id = engine?.pickCenter() ?? null
-    const piece = id === null ? undefined : pieces[id]
-    const next = piece && selectionOf(piece)
-    if (next) select(next)
+    if (id !== null) touch(pieces[id])
   }
 
-  /** Open a structure by its key, from search, a link or another card. */
-  async function open(asked: string, side: Side | null = null): Promise<boolean> {
+  /** Open a structure by its key, from search, a link or another card: `way` says which. */
+  async function open(
+    asked: string,
+    side: Side | null = null,
+    way: Way = 'alone',
+  ): Promise<boolean> {
     const key = currentKey(asked)
     const whole = organs?.wholes.get(key)
-    if (whole) return openWhole(whole)
+    const from = selected.value && stepFrom(selected.value, way === 'part')
+    if (whole) return openWhole(whole, way, from)
     const point = organs?.points.get(key)
     const unit = point?.unit ?? units?.byKey.get(skinTwin(key, view.value.sex)) ?? units?.find(key)
     if (!unit || (point && !point.at) || !(await bring([unit], unit.sex))) return false
@@ -1135,11 +1374,11 @@ export function useAtlas({
     const only = point && point.side !== 'pair' ? point.side : null
     const usual = has('r') ? 'r' : has('l') ? 'l' : ''
     const on: Side = only ?? (side && has(side) ? side : usual)
-    goTo({ ...selection(unit, on), ...(point && { point }) })
+    goTo({ ...selection(unit, on), ...(point && { point }) }, way, from)
     return true
   }
 
-  async function openWhole(whole: Whole): Promise<boolean> {
+  async function openWhole(whole: Whole, way: Way, from: Step | null): Promise<boolean> {
     const sex = whole.sex ?? view.value.sex
     if (
       !(await bring(
@@ -1149,7 +1388,7 @@ export function useAtlas({
     )
       return false
     const next = wholeSelection(whole)
-    if (next) goTo(next)
+    if (next) goTo(next, way, from)
     return next !== null
   }
 
@@ -1164,25 +1403,33 @@ export function useAtlas({
   }
 
   /** Undo whatever keeps it from showing, and go there. */
-  function goTo(next: Selection) {
+  function goTo(next: Selection, way: Way, from: Step | null) {
+    const now = view.value
+    const { isolated, aside } = now
+    // A part can be more than what the whole takes of it, and it is still a part.
+    const wider = isolated && (way === 'part' || way === 'beside') && isPartOf(isolated, from)
+    const open = wider ? { ...now, isolated: [...new Set([...isolated, ...next.ids])], aside } : now
+    const known = open.isolated?.length === isolated?.length ? now : open
     const revealed = revealing(
-      view.value,
+      known,
       next.unit.pieces.filter((p) => next.ids.includes(p.id)),
     )
-    if (revealed !== view.value) {
+    if (revealed !== now) {
       deselect()
       change(revealed)
     }
-    select(next, { travel: true })
+    select(next, { travel: true, way, from })
   }
+  /** The card they are on is of what is isolated. */
+  const isPartOf = (isolated: number[], from: Step | null) =>
+    from?.selection.ids.some((id) => isolated.includes(id)) ?? false
 
+  /** One of the portions of a structure, or all of it again. */
   function choosePart(part: string | null) {
     const sel = selected.value
-    if (!sel) return
+    if (!sel || part === sel.part) return
     const next = selection(sel.unit, sel.side, part)
-    selected.value = next
-    if (view.value.isolated) change(withIsolated(view.value, next.ids))
-    else repaint()
+    select(next, { travel: true, way: part === null ? 'alone' : sel.part ? 'beside' : 'part' })
   }
 
   function deselect() {
@@ -1196,6 +1443,7 @@ export function useAtlas({
   function close() {
     if (!selected.value) return
     deselect()
+    trail.value = []
     if (view.value.isolated) change(withIsolated(view.value, null))
     else repaint()
     if (returnToDouble) {
@@ -1209,10 +1457,26 @@ export function useAtlas({
     const sel = selected.value
     if (!sel) return
     insertions.value = 'off'
-    // Alone and hidden at once would leave an empty sheet.
-    const shown = view.value.isolated ? view.value : withRestored(view.value, sel.ids)
-    change(withIsolated(shown, view.value.isolated ? null : sel.ids))
+    if (!alone.value) {
+      const name = sel.point ? sel.unit.name : chosenTitle(sel)
+      change(withIsolated(view.value, sel.ids, { name, near: focusIds() }))
+      if (!sel.point) flyToAside()
+      return
+    }
+    // A part of something that was isolated goes back in with the rest of it.
+    const around = trail.value
+      .map((s) => s.view)
+      .findLast((v) => v.isolated && v.isolated.length > sel.ids.length)
+    if (!around) return wholeBody()
+    change({ ...view.value, isolated: around.isolated, aside: around.aside })
+    flyToSelected()
   }
+  /** What is isolated is just what the card is about. */
+  const alone = computed(() => {
+    const { isolated } = view.value
+    const ids = selected.value?.ids ?? []
+    return isolated?.length === ids.length && ids.every((id) => isolated.includes(id))
+  })
 
   const look = computed<Look>(() => lookOf(view.value, selected.value?.ids ?? []))
   function ghostSelected() {
@@ -1280,7 +1544,6 @@ export function useAtlas({
       return
     // The patches sit on bones in their place, so the pieces come back together.
     if (tool.value === 'spread') setTool(null)
-    if (view.value.isolated) change(withIsolated(view.value, null))
     insertions.value = 'on'
     if (double.value) {
       returnToDouble = true
@@ -1295,11 +1558,19 @@ export function useAtlas({
 
   function setTool(next: Tool | null) {
     const before = tool.value
-    if (next === before) return
+    if (next === before || (next && idle.value[next])) return
     tool.value = next
     applyCut()
     engine?.setSpread(next === 'spread' ? spread.value / 100 : 0, { glide: true })
     if (next === 'spread' && insertions.value !== 'off') void toggleInsertions()
+    // There is nothing to choose with only one: straight to telling its parts apart.
+    if (next === 'colors' && view.value.isolated && paletteOf(view.value) === 'natural')
+      if (asideParts.value.length > 1) setPalette('parts')
+    if (view.value.isolated && (next === 'cut' || next === 'spread' || before === 'spread')) {
+      if (next === 'cut') flyToCut()
+      else flyToAside()
+      return
+    }
     if (selected.value) {
       if (next === 'cut') flyToCut()
       return
@@ -1313,20 +1584,24 @@ export function useAtlas({
     }
   }
 
+  const cutBox = () =>
+    view.value.isolated ? (engine?.boxAround(view.value.aside.near) ?? null) : null
   function applyCut() {
     engine?.setCut(
-      tool.value === 'cut' ? cutPlane(cut.value.axis, cut.value.advance, cut.value.flipped) : null,
+      tool.value === 'cut'
+        ? cutPlane(cut.value.axis, cut.value.advance, cut.value.flipped, cutBox())
+        : null,
     )
   }
   /** Look at the section, near the chosen structure when there is one. */
   function flyToCut() {
-    if (!selected.value) return frame()
+    if (!selected.value && !view.value.isolated) return frame()
     if (double.value) {
       returnToDouble = true
       setDouble(false)
     }
     const { turn: degrees, rise } = cutView()
-    engine?.flyToPieces(focusIds(), degrees, rise)
+    engine?.flyToPieces(asideIds(), degrees, rise)
   }
   function setCut(next: Partial<Cut>) {
     const turned =
@@ -1340,11 +1615,12 @@ export function useAtlas({
     spread.value = amount
     if (tool.value !== 'spread') return
     engine?.setSpread(amount / 100)
-    refit({ instant: false })
+    if (view.value.isolated) flyToAside()
+    else refit({ instant: false })
   }
-  const toggleSeeThrough = () => change(withSeeThrough(view.value, !view.value.seeThrough))
+  const toggleSeeThrough = () => change(withSeeThrough(view.value, !seesThrough(view.value)))
   const setPalette = (palette: Palette) => {
-    if (palette !== view.value.palette) change(withPalette(view.value, palette))
+    if (palette !== paletteOf(view.value)) change(withPalette(view.value, palette))
   }
 
   /* ---------- what shows ---------- */
@@ -1388,11 +1664,12 @@ export function useAtlas({
   }
 
   const setDepth = (depth: number) => {
-    if (depth !== view.value.depth) change(withDepth(view.value, depth))
+    if (depth !== depthOf(view.value)) change(withDepth(view.value, depth))
   }
 
   function setRegion(region: RegionKey | null) {
     deselect()
+    trail.value = []
     returnToDouble = false
     change(withRegion(view.value, region))
     setDouble(region === null && tool.value !== 'cut')
@@ -1406,6 +1683,7 @@ export function useAtlas({
     if (!previous) return
     const regionChanged = previous.region !== view.value.region
     const sexChanged = previous.sex !== view.value.sex
+    const asideChanged = previous.isolated !== view.value.isolated
     if (sexChanged && !(await prepare(previous.sex))) return
     show(previous)
     if (sexChanged) refreshThumbnails()
@@ -1414,10 +1692,20 @@ export function useAtlas({
       setDouble(previous.region === null && tool.value !== 'cut')
       frame()
     } else if (sexChanged) refreshFrame()
+    else if (asideChanged && selected.value) flyToSelected()
+    else if (asideChanged) frame()
   }
 
+  /** All as it was at first. What is isolated stays so: it goes back to how it was isolated. */
   function reset() {
+    if (view.value.isolated) {
+      setTool(null)
+      change(withCleanAside(view.value))
+      flyToSelected()
+      return
+    }
     deselect()
+    trail.value = []
     returnToDouble = false
     setTool(null)
     change(initialView(view.value.sex))
@@ -1437,6 +1725,12 @@ export function useAtlas({
     turn,
     lookHeight,
     facing,
+    trail,
+    goBack,
+    alone,
+    wholeBody,
+    idle,
+    partLegend,
     canUndo: computed(() => undoSteps.value > 0),
     loaded,
     loading,
@@ -1457,6 +1751,7 @@ export function useAtlas({
     find: (query: string): Found =>
       index ? search(index, query, view.value.sex) : { hits: [], missing: null },
     unit: (key: string) => units?.find(key),
+    systemOf: (id: number) => pieces[id]?.system,
     /** What a key of a link or of the search stands for. */
     target: (key: string): Target | undefined => {
       const whole = organs?.wholes.get(key)
@@ -1466,6 +1761,16 @@ export function useAtlas({
       const unit = units?.find(key)
       return unit && { key, name: unit.name, unit, sex: unit.sex }
     },
+    /** The ones next to what is chosen, in the same order the card before lists them. */
+    beside: computed(() => {
+      const parent = trail.value.at(-1)
+      const now = selected.value
+      if (!parent?.part || !now) return []
+      const { unit, whole } = parent.selection
+      if (now.point) return (organs?.pointsOf(unit.key) ?? []).filter((p) => p.at !== null)
+      if (now.part) return unit.parts.map(({ entry, name }) => ({ key: entry, name }))
+      return byName(whole?.units ?? [])
+    }),
     /** The named spots of a structure. */
     pointsOf: (unit: Unit) => (organs?.pointsOf(unit.key) ?? []).filter((p) => p.at !== null),
     /** Where the chosen spot is on the screen. Null when what is chosen isn't one. */

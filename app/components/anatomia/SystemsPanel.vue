@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { DEPTH_LABELS, SYSTEMS } from '~/utils/anatomia/catalog'
 import type { Lock } from '~/utils/anatomia/parts'
 import type { SystemKey } from '~/utils/anatomia/types'
-import { type AtlasView, isOnlySystem, isWrap } from '~/utils/anatomia/view'
+import { type AtlasView, depthOf, isOnlySystem, isWrap, showsSystem } from '~/utils/anatomia/view'
 import LockIcon from './LockIcon.vue'
 
 const props = defineProps<{
@@ -24,17 +24,20 @@ defineEmits<{
 }>()
 
 const open = computed(() => SYSTEMS.map((s) => s.key).filter((key) => !props.locks[key]))
-const on = computed(() => open.value.filter((key) => props.view.systems[key]).length)
+const on = computed(() => open.value.filter((key) => showsSystem(props.view, key)).length)
+/** With something isolated, the systems are what goes around it. */
+const aside = computed(() => (props.view.isolated ? props.view.aside.name : null))
 /** Something is missing inside a system that is on. */
 const missing = (key: SystemKey) =>
+  !aside.value &&
   props.view.systems[key] &&
   !props.locks[key] &&
   (Boolean(props.altered[key]) ||
     (isWrap(key) && props.view.sheerWraps) ||
     (key === 'm' && props.view.depth > 1))
 const state = computed(() => {
-  if (props.view.isolated) return 'some'
   if (!on.value) return 'none'
+  if (aside.value) return on.value === open.value.length ? 'all' : 'some'
   return on.value === open.value.length &&
     !open.value.some((key) => missing(key) && !(isWrap(key) && !props.altered[key]))
     ? 'all'
@@ -43,16 +46,17 @@ const state = computed(() => {
 </script>
 
 <template>
+  <p v-if="aside" class="around">Prendé un sistema para sumarlo alrededor de <b>{{ aside }}</b>.</p>
   <div v-if="open.length" class="every" role="group" aria-label="Todos los sistemas">
     <span class="every__state" role="status">
       <i :class="`mark mark--${state}`" aria-hidden="true" />
-      {{ state === 'none' ? 'No se ve ninguno' : state === 'all' ? 'Se ve todo' : `Se ven ${on} de ${open.length}` }}
+      {{ state === 'none' ? (aside ? 'Ninguno sumado' : 'No se ve ninguno') : state === 'all' ? 'Se ve todo' : aside ? `Sumaste ${on} de ${open.length}` : `Se ven ${on} de ${open.length}` }}
     </span>
     <button type="button" :disabled="state === 'all' || loading.size > 0" @click="$emit('every', open, true)">
-      Ver todo
+      {{ aside ? 'Sumar todo' : 'Ver todo' }}
     </button>
     <button type="button" :disabled="state === 'none'" @click="$emit('every', open, false)">
-      Ocultar todo
+      {{ aside ? 'Quitar todo' : 'Ocultar todo' }}
     </button>
   </div>
   <ul class="systems">
@@ -64,21 +68,21 @@ const state = computed(() => {
           <small>{{ locks[s.key]?.text }}</small>
         </span>
       </button>
-      <div v-else class="system" :class="{ 'system--off': !view.systems[s.key] }">
+      <div v-else class="system" :class="{ 'system--off': !showsSystem(view, s.key) }">
         <img v-if="thumbs[s.key]" class="system__thumb" :src="thumbs[s.key]" alt="">
         <span v-else class="system__thumb" aria-hidden="true"><i :style="{ background: s.color }" /></span>
         <Switch
           class="system__switch"
-          :model-value="view.systems[s.key]"
+          :model-value="showsSystem(view, s.key)"
           :label="s.name"
-          :disabled="loading.has(s.key) && !view.systems[s.key]"
+          :disabled="loading.has(s.key) && !showsSystem(view, s.key)"
           @update:model-value="$emit('toggle', s.key, $event)"
         />
         <button
           type="button"
           class="system__only"
           :aria-pressed="isOnlySystem(view, s.key)"
-          :aria-label="`Ver solo: ${s.name}`"
+          :aria-label="aside ? `Sumar solo: ${s.name}` : `Ver solo: ${s.name}`"
           @click="$emit('only', s.key)"
         >
           Solo
@@ -92,18 +96,18 @@ const state = computed(() => {
           {{ !altered[s.key] && isWrap(s.key) ? 'Opaca' : 'Ver todo' }}
         </button>
       </p>
-      <div v-if="s.key === 'm' && view.systems.m && !locks.m" class="depth">
+      <div v-if="s.key === 'm' && showsSystem(view, 'm') && !locks.m" class="depth">
         <label for="atlas-depth">Profundidad</label>
-        <output for="atlas-depth">{{ DEPTH_LABELS[view.depth - 1] }}</output>
+        <output for="atlas-depth">{{ DEPTH_LABELS[depthOf(view) - 1] }}</output>
         <input
           id="atlas-depth"
           type="range"
           min="1"
           max="3"
           step="1"
-          :value="view.depth"
-          :aria-valuetext="DEPTH_LABELS[view.depth - 1]"
-          :style="{ '--fill': `${(view.depth - 1) * 50}%` }"
+          :value="depthOf(view)"
+          :aria-valuetext="DEPTH_LABELS[depthOf(view) - 1]"
+          :style="{ '--fill': `${(depthOf(view) - 1) * 50}%` }"
           @input="$emit('depth', Number(($event.target as HTMLInputElement).value))"
         >
       </div>
@@ -112,6 +116,12 @@ const state = computed(() => {
 </template>
 
 <style scoped>
+.around {
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
 .every {
   display: flex;
   flex-wrap: wrap;
